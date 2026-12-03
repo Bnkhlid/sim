@@ -45,45 +45,50 @@
     const camPos = robotCam.position;
     const fx = Math.cos(S.th), fz = -Math.sin(S.th);
 
-    // 1. Scan 15 FOV rays across [-49°, +49°] to find widest passable open corridor
-    const N = 15, half = 7, stepRad = 0.122; // ~7° per ray
-    const sec = [];
-    for (let k = 0; k < N; k++) {
-      const angOff = (k - half) * stepRad; // negative = right, positive = left
-      const a = S.th + angOff;
-      sec.push(Math.min(4, rayFn(camPos.x, camPos.z, Math.cos(a), -Math.sin(a))));
+    // 1. Physical robot-width (0.33m) corridor scanner across [-150°, +150°]
+    // Checks 3 parallel rays (left shoulder, center, right shoulder) so the robot never picks a crack too narrow!
+    function passableDist(ang) {
+      const ca = Math.cos(ang), sa = -Math.sin(ang);
+      const px = -Math.sin(ang), pz = -Math.cos(ang); // left perpendicular
+      let minD = 4;
+      for (const lat of [-0.165, 0, 0.165]) {
+        const ox = S.x + px * lat - ca * 0.04;
+        const oz = S.z + pz * lat - sa * 0.04;
+        minD = Math.min(minD, rayFn(ox, oz, ca, sa));
+      }
+      return Math.max(0, minD - 0.16); // distance from front bumper (RR~0.16)
     }
-    out.rightFree = (sec[2] + sec[3] + sec[4]) / 3;
-    out.centerFree = Math.min(sec[6], sec[7], sec[8]); // true bottleneck right in front
-    out.leftFree = (sec[10] + sec[11] + sec[12]) / 3;
 
-    // Wide-angle fallback (±70°..±100°) for dead-ends
+    out.centerFree = passableDist(S.th);
+    out.leftFree = (passableDist(S.th + 0.52) + passableDist(S.th + 0.87)) * 0.5;
+    out.rightFree = (passableDist(S.th - 0.52) + passableDist(S.th - 0.87)) * 0.5;
+
     let wL = 0, wR = 0;
-    for (const deg of [1.22, 1.57, 1.85]) {
-      wL += Math.min(4, rayFn(camPos.x, camPos.z, Math.cos(S.th + deg), -Math.sin(S.th + deg)));
-      wR += Math.min(4, rayFn(camPos.x, camPos.z, Math.cos(S.th - deg), -Math.sin(S.th - deg)));
+    for (const deg of [1.22, 1.57, 1.92]) {
+      wL += passableDist(S.th + deg);
+      wR += passableDist(S.th - deg);
     }
     out.wideDir = wL >= wR ? 1 : -1;
 
-    // Sliding 3-ray window (~21° wide) to pick the deepest truly passable open gap
-    let bestK = half, bestScore = -1, bestBottle = 0;
-    for (let k = 1; k < N - 1; k++) {
-      const bottle = Math.min(sec[k - 1], sec[k], sec[k + 1]);
-      const avg = (sec[k - 1] + sec[k] + sec[k + 1]) / 3;
-      const angOff = (k - half) * stepRad;
-      // Small preference for staying straight if straight ahead is already wide open (>= 1.25m)
-      const straightBonus = out.centerFree >= 1.25 ? (0.45 - Math.abs(angOff) * 0.5) : (-Math.abs(angOff) * 0.12);
-      const score = bottle * 1.15 + avg * 0.35 + straightBonus;
+    // Scan 25 candidate headings (-150° to +150°, every 12.5°) for best passable open path
+    let bestOff = 0, bestScore = -99, bestDist = out.centerFree;
+    for (let i = -12; i <= 12; i++) {
+      const angOff = i * 0.218; // ~12.5° step
+      const d = passableDist(S.th + angOff);
+      // Prefer open path >=0.6m; keep mild forward preference so it glides through gaps without spinning back
+      const capped = Math.min(d, 2.8);
+      const forwardBias = out.centerFree >= 0.85 ? (0.55 - Math.abs(angOff) * 0.45) : (-Math.abs(angOff) * 0.18);
+      const score = capped + forwardBias;
       if (score > bestScore) {
         bestScore = score;
-        bestK = k;
-        bestBottle = bottle;
+        bestOff = angOff;
+        bestDist = d;
       }
     }
-    out.openAngle = (bestK - half) * stepRad;
-    out.openDist = bestBottle;
-    out.openXNorm = Math.max(0.08, Math.min(0.92, 0.5 - (out.openAngle / 0.96) * 0.44));
-    out.bestDir = bestBottle > 0.55 ? (out.openAngle >= 0 ? 1 : -1) : out.wideDir;
+    out.openAngle = bestOff;
+    out.openDist = bestDist;
+    out.openXNorm = Math.max(0.06, Math.min(0.94, 0.5 - (out.openAngle / 0.96) * 0.44));
+    out.bestDir = bestDist > 0.35 ? (out.openAngle >= 0 ? 1 : -1) : out.wideDir;
     out.steerBias = Math.max(-1, Math.min(1, out.openAngle / 0.75));
 
     // 2. Project obstacle 3D AABBs into 2D camera bounding boxes

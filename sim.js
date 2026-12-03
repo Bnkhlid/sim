@@ -21,7 +21,7 @@ const PINS = [
   ['Buzzer', '+', 23, 'out'],
   ['LED', 'Anode', 19, 'out'],
   ['Button 1', 'OUT', 13, 'in'],
-  ['Button 2', 'OUT', 15, 'in'],
+  ['Button 2', 'OUT', 39, 'in'],
   ['HC-05 Bluetooth', 'TXD', 35, 'in'],
   ['HC-05 Bluetooth', 'RXD', 18, 'out']
 ];
@@ -95,36 +95,45 @@ const SCAN = { front: 400, left: 400, right: 400, rear: 400, leftT: -1, rightT: 
 const P = { stop: 25, side: 15, speed: 160, turnSpeed: 150, turnMs: 600, sweep: 60, servoDps: 300 };
 
 const DEF = `// JS simulation controller (NOT ESP32 firmware).
-// Fuses HC-SR04 Front/Rear + YOLO Vision (s.vis) + Dead-End 180° Escape.
+// Closed-loop YOLO Open-Path alignment + HC-SR04 fusion (no blind overshooting).
 if(st.revUntil>t) return {l:-p.speed*.7, r:-p.speed*.7, d:'escape: reversing'};
-if(st.until>t) return {l:-st.dir*p.turnSpeed, r:st.dir*p.turnSpeed, d:st.esc?'escape 180°':'turning '+(st.dir>0?'left':'right')};
-st.esc=0;
 if(!s.ok.front) return {l:0,r:0,d:'front sensor fault: safe stop'};
 const v=s.vis;
 if(s.bump){
-  st.dir=v?v.bestDir:(s.left>=s.right?1:-1); st.revUntil=t+320; st.until=t+320+p.turnMs;
+  st.dir=v?v.bestDir:(s.left>=s.right?1:-1); st.revUntil=t+280; st.turning=1; st.turnAt=t;
   return {l:-p.speed*.65,r:-p.speed*.65,d:'bumper contact: backing off'};
 }
-const visClose=v&&(v.centerFree*100<p.stop+6||v.moving);
-if(s.front<p.stop||visClose){
-  const moved=Math.hypot(s.x-(st.tx||s.x),s.z-(st.tz||s.z));
-  if(moved<0.42){ st.traps=(st.traps||0)+1; } else { st.traps=0; st.tx=s.x; st.tz=s.z; }
-  st.dir=v?v.bestDir:(s.left>=s.right?1:-1);
-  if(st.traps>=2||(s.left<p.side&&s.right<p.side&&s.ok.rear&&s.rear>p.stop)){
-    st.traps=0; st.esc=1; st.revUntil=t+420; st.until=t+420+p.turnMs*1.9;
-    return {l:-p.speed*.75,r:-p.speed*.75,d:'dead-end escape: reverse + 180°'};
+if(v){
+  if(st.turning){
+    if((Math.abs(v.openAngle)<0.28 && v.centerFree>0.36) || (st.turnAt && t-st.turnAt>2200)){ st.turning=0; }
+    else { return {l:-st.dir*p.turnSpeed*0.85, r:st.dir*p.turnSpeed*0.85, d:'YOLO aligning to open gap'}; }
   }
-  st.until=t+p.turnMs;
-  const why=v&&v.moving?'YOLO moving_obs':(visClose&&s.front>=p.stop?'YOLO ahead':'obstacle '+s.front.toFixed(0)+'cm');
-  return {l:0,r:0,d:why+': '+(st.dir>0?'left':'right')+' open'};
+  if(v.centerFree*100 < p.stop+8 || s.front < p.stop || v.moving){
+    if(v.openDist < 0.36 && s.ok.rear && s.rear > p.stop){
+      st.dir=v.bestDir; st.revUntil=t+320; st.turning=1; st.turnAt=t;
+      return {l:-p.speed*.75,r:-p.speed*.75,d:'trapped: backing out'};
+    }
+    if(Math.abs(v.openAngle)<=0.65 && v.openDist>0.44 && s.front>=p.stop){
+      const b=Math.max(-0.65,Math.min(0.65,v.openAngle*1.1));
+      return {l:p.speed*(1-b),r:p.speed*(1+b),d:'YOLO path: taking '+(b>0?'left':'right')+' gap'};
+    }
+    st.dir=v.openAngle>=0?1:-1; st.turning=1; st.turnAt=t;
+    return {l:-st.dir*p.turnSpeed*0.85, r:st.dir*p.turnSpeed*0.85, d:'YOLO turning to open gap'};
+  }
+  if((v.centerFree<1.4||Math.abs(v.openAngle)>0.16)&&v.openDist>v.centerFree+0.15){
+    const b=Math.max(-0.55,Math.min(0.55,v.openAngle*0.9));
+    return {l:p.speed*(1-b),r:p.speed*(1+b),d:'YOLO path: taking '+(b>0?'left':'right')+' gap'};
+  }
+  return {l:p.speed,r:p.speed,d:'path clear: forward'};
 }
-if(v&&(v.centerFree<1.45||Math.abs(v.openAngle)>0.16)&&v.openDist>v.centerFree+0.12){
-  const b=Math.max(-0.55,Math.min(0.55,v.openAngle*0.9));
-  return {l:p.speed*(1-b),r:p.speed*(1+b),d:'YOLO path: taking '+(b>0?'left':'right')+' gap'};
+if(st.until>t) return {l:-st.dir*p.turnSpeed, r:st.dir*p.turnSpeed, d:'turning '+(st.dir>0?'left':'right')};
+if(s.front<p.stop){
+  st.dir=s.left>=s.right?1:-1; st.until=t+p.turnMs;
+  return {l:0,r:0,d:'obstacle '+s.front.toFixed(0)+'cm'};
 }
 return {l:p.speed,r:p.speed,d:'path clear: forward'};`;
 
-let CTL = null, CTLERR = '', cst = { until: 0, revUntil: 0, dir: 1, traps: 0, esc: 0, tx: -1, tz: 0 };
+let CTL = null, CTLERR = '', cst = { until: 0, revUntil: 0, dir: 1, turning: 0, turnAt: 0 };
 function compile(src) {
   try { CTL = new Function('s', 'p', 'st', 't', src); CTLERR = ''; }
   catch (e) { CTLERR = e.message; }
@@ -153,7 +162,7 @@ const SC = {
 function load(n) {
   OBS = arena().concat((SC[n] || SC.single)());
   S = { x: -1, z: 0, th: 0, vl: 0, vr: 0, pl: 0, pr: 0, t: 0, dist: 0, col: 0, inCol: false, soc: 1, dec: '', steps: 0, vs: 0, turns: 0 };
-  cst = { until: 0, revUntil: 0, dir: 1, traps: 0, esc: 0, tx: -1, tz: 0 };
+  cst = { until: 0, revUntil: 0, dir: 1, turning: 0, turnAt: 0 };
   if (typeof window.createDSStore === 'function') DS = window.createDSStore();
   SN.sf.ang = 0; SN.sf.dir = 1;
   SN.sb.ang = 0; SN.sb.dir = 1;
@@ -761,8 +770,7 @@ function draw() {
         ['Decision', S.dec],
         ['Sim time', S.t.toFixed(1) + ' s']
       ].map(a => `<tr><td class=k>${a[0]}</td><td>${a[1]}</td></tr>`).join('')}</table>
-      <div class=row><label>Sensor fault: <select id=fs><option value="">none</option><option value=sf>front</option><option value=sb>rear</option></select></label></div>
-      <b>Validation</b>${VAL.length ? VAL.map(v => `<div class=${v.l}>${v.l === 'err' ? '✖' : '⚠'} ${v.m}</div>`).join('') : '<div class=ok>✔ No GPIO / voltage issues found</div>'}`;
+      <div class=row><label>Sensor fault: <select id=fs><option value="">none</option><option value=sf>front</option><option value=sb>rear</option></select></label></div>`;
       const f = $('#fs');
       if (f) {
         f.value = FAIL;
@@ -785,8 +793,7 @@ function draw() {
       if (ps) ps.onchange = () => { sel = ps.value; draw(); };
     } else if (cur === 'Pins') {
       e.innerHTML = `<div class=row><label><input type=checkbox id=hd ${HW.div ? 'checked' : ''}> Dividers fitted</label><label><input type=checkbox id=hg ${HW.gnd ? 'checked' : ''}> Common GND</label></div>
-      <table><tr><th>Component</th><th>Pin</th><th>GPIO</th><th>Type</th></tr>${PINS.map((r, i) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td><input type=number data-i=${i} value=${r[2]}></td><td>${r[3]}</td></tr>`).join('')}</table>
-      ${VAL.map(v => `<div class=${v.l}>${v.l === 'err' ? '✖' : '⚠'} ${v.m}</div>`).join('')}`;
+      <table><tr><th>Component</th><th>Pin</th><th>GPIO</th><th>Type</th></tr>${PINS.map((r, i) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td><input type=number data-i=${i} value=${r[2]}></td><td>${r[3]}</td></tr>`).join('')}</table>`;
       e.querySelectorAll('input[data-i]').forEach(i => i.onchange = () => { PINS[+i.dataset.i][2] = +i.value; revalidate(); });
       $('#hd').onchange = ev => { HW.div = ev.target.checked; revalidate(); };
       $('#hg').onchange = ev => { HW.gnd = ev.target.checked; revalidate(); };
@@ -937,7 +944,7 @@ $('#ap').onclick = () => {
     ? `<div class=err>✖ ${CTLERR}</div>`
     : '<div class=ok>✔ Compiled; applied to simulation</div>';
   lg(S.t, CTLERR ? 'Controller error: ' + CTLERR : 'Controller updated', 'val');
-  cst = { until: 0, revUntil: 0, dir: 1, traps: 0, esc: 0, tx: -1, tz: 0 };
+  cst = { until: 0, revUntil: 0, dir: 1, turning: 0, turnAt: 0 };
   if (typeof window.createDSStore === 'function') DS = window.createDSStore();
 };
 $('#df').onclick = () => { $('#src').value = DEF; $('#ap').onclick(); };
@@ -948,7 +955,7 @@ $('#mk').onclick = () => {
 
 function setMode(m) {
   mode = m;
-  if (m === 'auto') cst = { until: 0, revUntil: 0, dir: 1 };
+  if (m === 'auto') cst = { until: 0, revUntil: 0, dir: 1, turning: 0, turnAt: 0 };
   for (const k of ['auto', 'man', 'test']) $('#m_' + k).classList.toggle('on', k === m);
 }
 $('#m_auto').onclick = () => setMode('auto');

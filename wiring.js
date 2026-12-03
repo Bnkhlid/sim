@@ -344,11 +344,7 @@
     init3DWiring();
     if (!inited) return;
 
-    if (wValEl) {
-      wValEl.innerHTML = VAL.length
-        ? VAL.map(v => `<span class="badge ${v.l === 'err' ? 'err' : ''}" style="${v.l !== 'err' ? 'background:rgba(245,185,66,.15);color:var(--wn)' : ''}">${v.l === 'err' ? '✖' : '⚠'} ${v.m}</span>`).join('')
-        : '<span class="badge ok">✔ 3D Wiring valid: all GPIOs, Echo dividers, and common GND OK</span>';
-    }
+    if (wValEl) wValEl.innerHTML = '';
 
     const hasErr = (comp) => VAL.some(v => v.l === 'err' && (v.c === comp || v.c === '*' || (comp && v.c && v.c.startsWith(comp))));
 
@@ -922,7 +918,7 @@
     if (bzP)  routePin(bzPts[0], gPos(bzP[2], gSide(bzP[2])), 1.92, .42, C.dig, 'Active Buzzer (+)', `ESP32 GPIO${bzP[2]}`, 'Proximity Alarm');
     if (ledP) routePin(ledPts[0], gPos(ledP[2], gSide(ledP[2])), 2.00, .38, C.dig, 'Status LED (via 220 Ω)', `ESP32 GPIO${ledP[2]}`, 'Digital Output');
     if (b1P)  routePin(btOutPts[0], gPos(b1P[2], gSide(b1P[2])), -1.32, .44, C.echo, 'Button 1 OUT', `ESP32 GPIO${b1P[2]}`, 'Digital Input');
-    if (b2P)  routePin(btOutPts[1], gPos(b2P[2], gSide(b2P[2])), 2.08, .46, C.echo, 'Button 2 OUT', `ESP32 GPIO${b2P[2]}`, 'Digital Input');
+    if (b2P)  routePin(btOutPts[1], gPos(b2P[2], gSide(b2P[2])), gSide(b2P[2]) === 'L' ? -1.40 : 2.08, .46, C.echo, 'Button 2 OUT', `ESP32 GPIO${b2P[2]}`, 'Digital Input');
     if (hcTx) routePin(hcPts[2], gPos(hcTx[2], gSide(hcTx[2])), -1.22, .48, C.echo, 'HC-05 TXD', `ESP32 GPIO${hcTx[2]} (RX)`, 'Bluetooth UART 3.3V');
     if (hcRx) routePin(hcPts[3], gPos(hcRx[2], gSide(hcRx[2])),  1.22, .50, C.dig,  'HC-05 RXD', `ESP32 GPIO${hcRx[2]} (TX)`, 'Bluetooth UART 3.3V');
   };
