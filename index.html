@@ -43,7 +43,6 @@ button.es{background:var(--er);color:#fff;border-color:var(--er);font-weight:600
   border:1px solid rgba(47,211,160,.55);border-radius:8px;overflow:hidden;
   box-shadow:0 6px 20px rgba(0,0,0,.45);pointer-events:none;background:transparent
 }
-#camBox.off{display:none}
 #camHdr{
   display:flex;align-items:center;justify-content:space-between;
   padding:3px 8px;font-size:11px;font-weight:700;letter-spacing:.04em;
@@ -51,7 +50,19 @@ button.es{background:var(--er);color:#fff;border-color:var(--er);font-weight:600
 }
 #camDot{width:7px;height:7px;border-radius:50%;background:var(--er);display:inline-block;margin-right:5px;box-shadow:0 0 6px var(--er)}
 #camView{width:246px;height:152px;background:transparent;position:relative}
-#camOverlay{position:absolute;left:0;bottom:0;width:246px;height:152px;pointer-events:none}
+#camBox.off{display:none}
+#camOverlay{position:absolute;left:8px;top:31px;width:246px;height:152px;pointer-events:none;z-index:2}
+#camBox.off ~ #camOverlay{display:none}
+#view.detecting #camBox{display:none}
+#view.detecting #camOverlay{left:0;top:0;bottom:auto;width:100%;height:100%;z-index:2}
+#view.detecting #camBox.off ~ #camOverlay{display:block}
+#speedHud{position:absolute;left:8px;top:187px;z-index:3;min-width:142px;padding:8px 11px;border:1px solid rgba(47,211,160,.48);border-radius:10px;background:rgba(10,16,23,.82);box-shadow:0 5px 16px rgba(0,0,0,.35);pointer-events:none}
+#view.detecting #speedHud{right:10px;bottom:64px;left:auto;top:auto}
+.speedHead{display:flex;justify-content:space-between;align-items:center;color:#a9bacb;font-size:10px;letter-spacing:.08em;font-weight:700}
+#speedGear{color:#2fd3a0;border:1px solid rgba(47,211,160,.45);border-radius:4px;padding:1px 5px}
+.speedRead{display:flex;align-items:baseline;gap:5px;margin:1px 0}.speedRead strong{font-size:31px;line-height:1.1;font-variant-numeric:tabular-nums;color:#f8fafc}.speedRead span{font-size:11px;color:#a9bacb}
+#speedSub{font:10px ui-monospace,monospace;color:#a9bacb}
+.speedTrack{height:4px;margin-top:6px;border-radius:9px;background:#263241;overflow:hidden}.speedTrack i{display:block;width:0;height:100%;border-radius:9px;background:linear-gradient(90deg,#2fd3a0,#f5b942,#ff5c5c);transition:width .12s linear}
 .kpi-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin-bottom:8px}
 .kpi{border:1px solid var(--bd);border-radius:7px;padding:6px 8px;background:var(--pn2)}
 .kpi .kl{font-size:11px;color:var(--mu)}.kpi .kv{font-size:15px;font-weight:700;margin-top:2px}
@@ -129,6 +140,10 @@ input[type=number]{width:62px;padding:4px 6px}
   #side{width:auto;height:46%;border-left:0;border-top:1px solid var(--bd)}
   #camBox{width:155px}
   #camView{width:155px;height:96px}
+  #camOverlay{left:8px;top:26px;width:155px;height:96px}
+  #speedHud{left:8px;top:129px;right:auto;bottom:auto;min-width:120px;padding:5px 7px}
+  .speedRead strong{font-size:24px}
+  #speedSub{font-size:9px}
 }
 </style>
 </head>
@@ -145,7 +160,22 @@ input[type=number]{width:62px;padding:4px 6px}
   <button id="es" class="es">E-STOP</button>
   <select id="spd" aria-label="Simulation speed"><option>1</option><option>2</option><option>4</option></select>
   <span class="k">×</span>
+  <select id="routeSelect" aria-label="Autonomous route" title="Autonomous route">
+    <option value="outer">Citywide Route</option>
+  </select>
+  <select id="maxSpdSel" title="Maximum target speed limit (ramps automatically from 0)">
+    <option value="50">Max 50</option>
+    <option value="60">Max 60</option>
+    <option value="70" selected>Max 70</option>
+    <option value="80">Max 80</option>
+    <option value="90">Max 90</option>
+    <option value="100">Max 100</option>
+    <option value="120">Max 120</option>
+  </select>
   <button id="bzMute" class="on" title="Mute or unmute proximity buzzer">🔊 Buzzer</button>
+  <button id="tgTraffic" class="on" title="Stop at Red/Yellow traffic lights">🚦 Traffic Stop</button>
+  <button id="tgLine" title="Use the IR line sensor to help steer">🛣️ Line Follow</button>
+  <button id="tgDay" class="on" title="Toggle Day/Night for Light Sensor (LDR)">☀️ Day</button>
 </div>
 
 <div id="main">
@@ -154,7 +184,13 @@ input[type=number]{width:62px;padding:4px 6px}
     <div id="camBox">
       <div id="camHdr"><span><span id="camDot"></span>ROBOT CAM</span><span id="camYoloTag" style="font-size:10px;opacity:.9">YOLOv8n · ON</span></div>
       <div id="camView"></div>
-      <canvas id="camOverlay" width="246" height="152"></canvas>
+    </div>
+    <canvas id="camOverlay" width="246" height="152"></canvas>
+    <div id="speedHud" aria-label="Live vehicle speed">
+      <div class="speedHead"><span>VEHICLE SPEED</span><b id="speedGear">D</b></div>
+      <div class="speedRead"><strong id="speedValue">0</strong><span>km/h</span></div>
+      <div id="speedSub">0.00 m/s</div>
+      <div class="speedTrack"><i id="speedBar"></i></div>
     </div>
     <div id="dp" aria-label="Manual directional controls">
       <span></span><button data-d="f" title="Forward (W / Up Arrow)">▲</button><span></span>
@@ -167,7 +203,10 @@ input[type=number]{width:62px;padding:4px 6px}
       <button id="fol" class="on">Follow</button><button id="tw" class="on">Wires</button>
       <button id="tr" class="on">Rays</button><button id="tg" class="on">Grid</button>
       <button id="tc" class="on">📷 Cam</button>
+      <button id="camPerspective" title="Switch to the robot’s object-detection camera view">🎥 AI View</button>
       <button id="ty" class="on" title="Toggle YOLO Object Detection & Vision Assist">🎯 YOLO</button>
+      <button id="goalBtn" title="Choose a destination on the city map">🚩 Set Goal</button>
+      <button id="clearGoalBtn" title="Remove the current destination">Clear Goal</button>
     </div>
   </div>
   <div id="side">
@@ -205,6 +244,7 @@ input[type=number]{width:62px;padding:4px 6px}
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="wiring.js"></script>
+<script src="city.js"></script>
 <script src="ai_ds.js"></script>
 <script src="sim.js"></script>
 </body>

@@ -6,11 +6,11 @@
   let clickMeshes = [], wireEntries = [], partDetails = {}, compLabels = [], selWire = null;
 
   // Orbit + pan camera state (framed so ALL components & pins fit cleanly)
-  const WC = { az: 0.0, el: 0.96, r: 13.8, tx: 0.75, tz: 0.35 };
+  const WC = { az: 0.0, el: 0.96, r: 15.8, tx: 0.15, tz: 0.55 };
   const W_VIEWS = {
-    iso:   { az: 0.0,  el: 0.96, r: 13.8, tx: 0.75, tz: 0.35 },
-    top:   { az: 0.0,  el: 1.54, r: 13.8, tx: 0.75, tz: 0.35 },
-    front: { az: 0.0,  el: 0.48, r: 13.0, tx: 0.75, tz: 0.35 }
+    iso:   { az: 0.0,  el: 0.96, r: 15.8, tx: 0.15, tz: 0.55 },
+    top:   { az: 0.0,  el: 1.54, r: 15.8, tx: 0.15, tz: 0.55 },
+    front: { az: 0.0,  el: 0.48, r: 15.0, tx: 0.15, tz: 0.55 }
   };
 
   function setWCam() {
@@ -440,19 +440,21 @@
     bx(.18, .08, .18, 0x94a3b8, -.40, .15, 1.50, wRoot, espTag);
     bx(.18, .08, .18, 0x94a3b8, .40, .15, 1.50, wRoot, espTag);
 
-    const LEFT_PINS  = ['3V3', 'EN', 36, 39, 34, 35, 32, 33, 25, 26, 27, 14, 12, 'GND_L', 13];
-    const RIGHT_PINS = ['VIN', 'GND_R', 15, 2, 4, 16, 17, 5, 18, 19, 21, 'RX0', 'TX0', 22, 23];
-    const lPts = pinRow(15, -.80, .13, -1.26, 0, .18, wRoot, espTag);
-    const rPts = pinRow(15,  .80, .13, -1.26, 0, .18, wRoot, espTag);
-    silkStrip(LEFT_PINS.map(p => p === 'GND_L' ? 'GND' : (typeof p === 'number' ? 'G' + p : p)), -.60, .114, 0.0, .26, 2.70, false, wRoot, '#111827', '#93c5fd');
-    silkStrip(RIGHT_PINS.map(p => p === 'GND_R' ? 'GND' : (typeof p === 'number' ? 'G' + p : p)), .60, .114, 0.0, .26, 2.70, false, wRoot, '#111827', '#93c5fd');
+    const LEFT_PINS  = ['3V3', 'EN', 36, 39, 34, 35, 32, 33, 25, 26, 27, 14, 12, 'GND_L', 13, 0];
+    const RIGHT_PINS = ['VIN', 'GND_R', 15, 2, 4, 16, 17, 5, 18, 19, 21, 'RX0', 'TX0', 22, 23, 'GND2'];
+    const lPts = pinRow(16, -.80, .13, -1.31, 0, .175, wRoot, espTag);
+    const rPts = pinRow(16,  .80, .13, -1.31, 0, .175, wRoot, espTag);
+    silkStrip(LEFT_PINS.map(p => p === 'GND_L' ? 'GND' : (typeof p === 'number' ? 'G' + p : p)), -.60, .114, 0.0, .26, 2.84, false, wRoot, '#111827', '#93c5fd');
+    silkStrip(RIGHT_PINS.map(p => (p === 'GND_R' || p === 'GND2') ? 'GND' : (typeof p === 'number' ? 'G' + p : p)), .60, .114, 0.0, .26, 2.84, false, wRoot, '#111827', '#93c5fd');
 
     const espPos = {};
     LEFT_PINS.forEach((p, i) => { espPos[String(p)] = lPts[i]; });
     RIGHT_PINS.forEach((p, i) => { espPos[String(p)] = rPts[i]; });
+    espPos['3'] = espPos['RX0'];
+    espPos['1'] = espPos['TX0'];
     const gPos = (g, side) => espPos[String(g)] || [side === 'L' ? -1.05 : 1.05, .24, -1.45];
     const gSide = (g) => LEFT_PINS.includes(g) ? 'L' : 'R';
-    addLabel('ESP32 DevKit (30-Pin)', 0, .35, -1.92);
+    addLabel('ESP32 DevKit (32-Pin)', 0, .35, -1.92);
 
     partDetails[espTag] = {
       title: 'ESP32 DevKit V1 (30-Pin)',
@@ -541,6 +543,51 @@
       pins: [['+ / − Rails', '5V / 3.3V & GND distribution rails'], ['Main Matrix', '63 columns for ESP32, divider resistors & jumpers']]
     };
 
+    // ===== 2E. LINE TRACK SENSOR (3-CH TCRT5000 IR) =====
+    const ltX = 0.0, ltZ = 4.88;
+    const ltTag = 'Line Track Sensor';
+    bx(1.85, .08, .72, 0x0f172a, ltX, .06, ltZ, wRoot, ltTag);
+    [-0.55, 0.0, 0.55].forEach(dx => {
+      bx(.22, .11, .16, 0x111827, ltX + dx, .14, ltZ + .18, wRoot, ltTag);
+      cy(.035, .04, 0x3b82f6, ltX + dx - .05, .20, ltZ + .18, 'y', wRoot, ltTag);
+      cy(.035, .04, 0x020617, ltX + dx + .05, .20, ltZ + .18, 'y', wRoot, ltTag);
+    });
+    bx(.22, .12, .22, 0x1d4ed8, ltX - .72, .14, ltZ - .10, wRoot, ltTag); // trim pot
+    const ltPts = pinRow(5, ltX - .36, .12, ltZ - .28, .18, 0, wRoot, ltTag);
+    silkStrip(['VCC', 'GND', 'L', 'C', 'R'], ltX, .105, ltZ - .10, .92, .16, true, wRoot, '#0f172a', '#2fd3a0');
+    addLabel('Line Track Sensor (L/C/R)', ltX, .38, ltZ - .42);
+    const ltL = pinFn('Line Track', 'L'), ltC = pinFn('Line Track', 'C'), ltR = pinFn('Line Track', 'R');
+    partDetails[ltTag] = {
+      title: 'IR Line Tracking Sensor (3-Channel TCRT5000)',
+      pins: [
+        ['VCC', '5V Rail'],
+        ['GND', HW.gnd ? 'Common GND' : 'MISSING GND'],
+        ['L (Left)', ltL ? `ESP32 GPIO${ltL[2]}` : 'Unmapped'],
+        ['C (Center)', ltC ? `ESP32 GPIO${ltC[2]}` : 'Unmapped'],
+        ['R (Right)', ltR ? `ESP32 GPIO${ltR[2]}` : 'Unmapped']
+      ]
+    };
+
+    // ===== 2F. LIGHT SENSOR (LDR PHOTORESISTOR) =====
+    const ldrX = -2.35, ldrZ = 4.60;
+    const ldrTag = 'Light Sensor (LDR)';
+    bx(1.15, .08, .70, 0x1d4ed8, ldrX, .06, ldrZ, wRoot, ldrTag);
+    cy(.16, .06, 0xc2410c, ldrX - .26, .13, ldrZ, 'y', wRoot, ldrTag); // CdS photoresistor cell
+    bx(.22, .05, .04, 0xfdba74, ldrX - .26, .165, ldrZ, wRoot, ldrTag);
+    bx(.22, .12, .22, 0x2563eb, ldrX + .06, .14, ldrZ, wRoot, ldrTag); // trim pot
+    const ldrPts = pinRow(3, ldrX + .46, .12, ldrZ - .18, 0, .18, wRoot, ldrTag);
+    silkStrip(['3V3', 'GND', 'DO'], ldrX + .28, .105, ldrZ, .22, .56, false, wRoot, '#1e3a8a', '#fde047');
+    addLabel('Light Sensor (LDR)', ldrX, .36, ldrZ - .48);
+    const ldrP = pinFn('Light Sensor', 'DO');
+    partDetails[ldrTag] = {
+      title: 'Light Sensor Module (LDR Photoresistor)',
+      pins: [
+        ['VCC', 'ESP32 3.3V'],
+        ['GND', HW.gnd ? 'Common GND' : 'MISSING GND'],
+        ['DO', ldrP ? `ESP32 GPIO${ldrP[2]} (RX0)` : 'Unmapped']
+      ]
+    };
+
     // ===== 2D. 5V VOLTAGE REGULATOR (L7805CV TO-220) =====
     const regX = 1.95, regZ = -2.95;
     const regTag = '5V Regulator (L7805CV)';
@@ -607,6 +654,8 @@
     const svfPins = buildSG90(-4.35, -1.70, 'SG90 Servo Front', 'Servo Front');
     const sbPins  = buildHCSR04(-4.35,  0.00, 'HC-SR04 Rear',  'HC-SR04 Rear');
     const svbPins = buildSG90(-4.35,  1.55, 'SG90 Servo Rear', 'Servo Rear');
+    const slPins  = buildHCSR04(-6.45, -1.70, 'HC-SR04 Left (Side)',  'HC-SR04 Left');
+    const srPins  = buildHCSR04(-6.45,  0.50, 'HC-SR04 Right (Side)', 'HC-SR04 Right');
 
     // SSD1306 OLED
     const oledTag = 'OLED SSD1306';
@@ -814,13 +863,15 @@
     trace([[2.45, .30, -2.3], [regPts[0][0], .30, -2.3], regPts[0]], C.v5, 'Power Switch OUT', 'L7805CV Regulator IN', '7.4 V Unregulated Input');
     junctionDot([2.45, .30, -2.3], C.v5);
 
-    const gndBusZ = 5.15;
+    const gndBusZ = 5.65;
     if (HW.gnd) {
       // Main Common GND Trunk along bottom + right + left
       trace([batPins[1], [4.75, .16, batPins[1][2]], [4.75, .14, gndBusZ], [-3.25, .14, gndBusZ]], C.gnd, 'Battery −', 'Common GND Bus', 'Common Ground', .028);
       trace([l2Pwr[1], [2.15, .20, l2Pwr[1][2]], [2.15, .14, gndBusZ]], C.gnd, 'L298N GND', 'Common GND Bus', 'Common Ground');
       trace([espPos['GND_L'], [-1.15, .18, espPos['GND_L'][2]], [-1.15, .14, gndBusZ]], C.gnd, 'ESP32 GND', 'Common GND Bus', 'Common Ground');
       trace([espPos['GND_R'], [1.15, .18, espPos['GND_R'][2]], [1.15, .14, gndBusZ]], C.gnd, 'ESP32 GND', 'Common GND Bus', 'Common Ground');
+      trace([ltPts[1], [ltPts[1][0], .18, gndBusZ]], C.gnd, 'Line Track GND', 'Common GND Bus', 'Common Ground');
+      trace([ldrPts[1], [-2.0, .18, ldrPts[1][2]], [-2.0, .14, gndBusZ]], C.gnd, 'Light Sensor GND', 'Common GND Bus', 'Common Ground');
       trace([camPts[1], [camPts[1][0], .22, camPts[1][2]], [-1.15, .22, camPts[1][2]], [-1.15, .18, espPos['GND_L'][2]]], C.gnd, 'Robot Cam GND', 'Common GND', 'Common Ground');
       trace([regPts[1], [regPts[1][0], .22, -2.15], [2.15, .22, -2.15], [2.15, .20, l2Pwr[1][2]]], C.gnd, 'L7805CV GND', 'Common GND', 'Common Ground');
       trace([hcPts[1], [hcPts[1][0], .22, hcPts[1][2]], [2.15, .22, hcPts[1][2]], [2.15, .22, -2.15]], C.gnd, 'HC-05 Bluetooth GND', 'Common GND', 'Common Ground');
@@ -829,11 +880,16 @@
       addLabel('✖ NO COMMON GND', 0, .45, gndBusZ, true);
     }
 
-    // Left peripherals GND to trunk (-3.25)
+    // Left peripherals GND to trunk (-3.25) & outer left trunk (-5.45)
     trace([[-3.25, .14, sfPins.gnd[2]], [-3.25, .14, gndBusZ]], C.gnd, 'Left GND Trunk', 'Common GND Bus', 'Common Ground', .024, false);
     [[sfPins.gnd, 'HC-SR04 Front'], [svfPins.gnd, 'Servo Front'], [sbPins.gnd, 'HC-SR04 Rear'], [svbPins.gnd, 'Servo Rear'], [oledPts[1], 'OLED'], [mpuPts[1], 'MPU6050']].forEach(([pt, nm]) => {
       trace([pt, [pt[0], .18, pt[2]], [-3.25, .18, pt[2]], [-3.25, .14, pt[2]]], C.gnd, `${nm} GND`, 'Common GND Bus', 'Common Ground');
       junctionDot([-3.25, .14, pt[2]], C.gnd);
+    });
+    trace([[-5.45, .14, slPins.gnd[2]], [-5.45, .14, gndBusZ], [-3.25, .14, gndBusZ]], C.gnd, 'Side US GND Trunk', 'Common GND Bus', 'Common Ground', .024, false);
+    [[slPins.gnd, 'HC-SR04 Left'], [srPins.gnd, 'HC-SR04 Right']].forEach(([pt, nm]) => {
+      trace([pt, [pt[0], .18, pt[2]], [-5.45, .18, pt[2]], [-5.45, .14, pt[2]]], C.gnd, `${nm} GND`, 'Common GND Bus', 'Common Ground');
+      junctionDot([-5.45, .14, pt[2]], C.gnd);
     });
     // Right peripherals GND to trunk (4.75)
     [[bzPts[1], 'Buzzer'], [ledPts[1], 'LED'], [btGndPts[0], 'Button 1'], [btGndPts[1], 'Button 2']].forEach(([pt, nm]) => {
@@ -850,6 +906,10 @@
     [[sfPins.vcc, 'HC-SR04 Front'], [svfPins.vcc, 'Servo Front'], [sbPins.vcc, 'HC-SR04 Rear'], [svbPins.vcc, 'Servo Rear']].forEach(([pt, nm]) => {
       trace([[p5TrunkX, .36, pt[2]], [pt[0], .36, pt[2]], pt], C.v5, '5 V Rail', `${nm} VCC`, '5 V Power');
       junctionDot([p5TrunkX, .36, pt[2]], C.v5);
+    });
+    [[slPins.vcc, 'HC-SR04 Left'], [srPins.vcc, 'HC-SR04 Right']].forEach(([pt, nm]) => {
+      trace([[p5TrunkX, .40, pt[2]], [pt[0], .40, pt[2]], pt], C.v5, '5 V Rail', `${nm} VCC`, '5 V Power');
+      junctionDot([p5TrunkX, .40, pt[2]], C.v5);
     });
 
     // 3.3V Rail: ESP32 3V3 -> Camera, OLED, MPU6050
@@ -902,6 +962,15 @@
     const svbS = pinFn('Servo Rear', 'SIGNAL');
     if (svbS) routePin(svbPins.sig, gPos(svbS[2], gSide(svbS[2])), 1.44, .47, C.pwm, 'SG90 Servo Rear SIG', `ESP32 GPIO${svbS[2]}`, '50 Hz PWM');
 
+    // Left & Right Side HC-SR04 Ultrasonics
+    const slT = pinFn('HC-SR04 Left', 'TRIG'), slE = pinFn('HC-SR04 Left', 'ECHO');
+    if (slT) routePin(slPins.trig, gPos(slT[2], gSide(slT[2])), 1.50, .58, C.dig, 'HC-SR04 Left TRIG', `ESP32 GPIO${slT[2]}`, 'Shared TRIG Bus');
+    if (slE) routePin(slPins.echo, gPos(slE[2], gSide(slE[2])), -1.62, .56, C.echo, 'HC-SR04 Left ECHO', `ESP32 GPIO${slE[2]}`, 'Side US Left Echo (3.3V via divider)');
+
+    const srT = pinFn('HC-SR04 Right', 'TRIG'), srE = pinFn('HC-SR04 Right', 'ECHO');
+    if (srT) routePin(srPins.trig, gPos(srT[2], gSide(srT[2])), 1.58, .60, C.dig, 'HC-SR04 Right TRIG', `ESP32 GPIO${srT[2]}`, 'Shared TRIG Bus');
+    if (srE) routePin(srPins.echo, gPos(srE[2], gSide(srE[2])), 1.70, .62, C.echo, 'HC-SR04 Right ECHO', `ESP32 GPIO${srE[2]}`, 'Side US Right Echo (3.3V via divider)');
+
     // I2C Bus (OLED + MPU6050)
     if (oScl) routePin(oledPts[2], gPos(oScl[2], gSide(oScl[2])), 1.56, .54, C.i2c, 'OLED SCL', `ESP32 GPIO${oScl[2]}`, 'I²C Clock');
     if (oSda) routePin(oledPts[3], gPos(oSda[2], gSide(oSda[2])), 1.64, .51, C.i2c, 'OLED SDA', `ESP32 GPIO${oSda[2]}`, 'I²C Data');
@@ -920,6 +989,14 @@
     if (b1P)  routePin(btOutPts[0], gPos(b1P[2], gSide(b1P[2])), -1.32, .44, C.echo, 'Button 1 OUT', `ESP32 GPIO${b1P[2]}`, 'Digital Input');
     if (b2P)  routePin(btOutPts[1], gPos(b2P[2], gSide(b2P[2])), gSide(b2P[2]) === 'L' ? -1.40 : 2.08, .46, C.echo, 'Button 2 OUT', `ESP32 GPIO${b2P[2]}`, 'Digital Input');
     if (hcTx) routePin(hcPts[2], gPos(hcTx[2], gSide(hcTx[2])), -1.22, .48, C.echo, 'HC-05 TXD', `ESP32 GPIO${hcTx[2]} (RX)`, 'Bluetooth UART 3.3V');
-    if (hcRx) routePin(hcPts[3], gPos(hcRx[2], gSide(hcRx[2])),  1.22, .50, C.dig,  'HC-05 RXD', `ESP32 GPIO${hcRx[2]} (TX)`, 'Bluetooth UART 3.3V');
+    if (hcRx) routePin(hcRx ? hcPts[3] : hcPts[3], gPos(hcRx[2], gSide(hcRx[2])),  1.22, .50, C.dig,  'HC-05 RXD', `ESP32 GPIO${hcRx[2]} (TX)`, 'Bluetooth UART 3.3V');
+
+    // Line Track Sensor & Light Sensor (LDR)
+    trace([ltPts[0], [ltPts[0][0], .36, 2.3], [1.48, .36, 2.3], [1.48, .36, espPos['VIN'][2]]], C.v5, '5 V Rail', 'Line Track VCC', '5 V Power');
+    trace([[p3TrunkX, .32, mpuPts[0][2]], [p3TrunkX, .32, ldrPts[0][2]], ldrPts[0]], C.v3, 'ESP32 3V3', 'Light Sensor VCC', '3.3 V Power');
+    if (ltL) routePin(ltPts[2], gPos(ltL[2], gSide(ltL[2])), -1.48, .44, C.echo, 'Line Track L', `ESP32 GPIO${ltL[2]}`, 'IR Line Input');
+    if (ltC) routePin(ltPts[3], gPos(ltC[2], gSide(ltC[2])),  1.42, .46, C.echo, 'Line Track C', `ESP32 GPIO${ltC[2]}`, 'IR Line Input');
+    if (ltR) routePin(ltPts[4], gPos(ltR[2], gSide(ltR[2])),  1.52, .48, C.echo, 'Line Track R', `ESP32 GPIO${ltR[2]}`, 'IR Line Input');
+    if (ldrP) routePin(ldrPts[2], gPos(ldrP[2], gSide(ldrP[2])), 1.62, .50, C.echo, 'Light Sensor DO', `ESP32 GPIO${ldrP[2]}`, 'Ambient Light');
   };
 })();

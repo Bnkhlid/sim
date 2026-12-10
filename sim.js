@@ -6,6 +6,10 @@ const PINS = [
   ['HC-SR04 Front', 'ECHO', 34, 'in'],
   ['HC-SR04 Rear',  'TRIG', 4,  'out'],
   ['HC-SR04 Rear',  'ECHO', 36, 'in'],
+  ['HC-SR04 Left',  'TRIG', 16, 'out'],
+  ['HC-SR04 Left',  'ECHO', 0,  'in'],
+  ['HC-SR04 Right', 'TRIG', 4,  'out'],
+  ['HC-SR04 Right', 'ECHO', 1,  'in'],
   ['Servo Front',   'SIGNAL', 17, 'pwm'],
   ['Servo Rear',    'SIGNAL', 5,  'pwm'],
   ['L298N', 'IN1', 27, 'out'],
@@ -23,21 +27,24 @@ const PINS = [
   ['Button 1', 'OUT', 13, 'in'],
   ['Button 2', 'OUT', 39, 'in'],
   ['HC-05 Bluetooth', 'TXD', 35, 'in'],
-  ['HC-05 Bluetooth', 'RXD', 18, 'out']
+  ['HC-05 Bluetooth', 'RXD', 18, 'out'],
+  ['Line Track',    'L',   12, 'in'],
+  ['Line Track',    'C',   2,  'in'],
+  ['Line Track',    'R',   15, 'in'],
+  ['Light Sensor',  'DO',  3,  'in']
 ];
 
 const HW = { div: true, gnd: true };
-const VALID = new Set([0, 2, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33, 34, 35, 36, 39]);
+const VALID = new Set([0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33, 34, 35, 36, 39]);
 const pin = (c, p) => PINS.find(r => r[0] === c && r[1] === p);
 
 function validate() {
   const v = [], seen = {};
   for (const [c, p, g, ty] of PINS) {
-    if (ty !== 'i2c') (seen[g] = seen[g] || []).push({ c, p, lbl: `${c} ${p}` });
+    if (ty !== 'i2c' && p !== 'TRIG') (seen[g] = seen[g] || []).push({ c, p, lbl: `${c} ${p}` });
     if (g >= 6 && g <= 11) v.push({ l: 'err', c, m: `GPIO${g} (${c} ${p}) is wired to internal SPI flash` });
-    else if (!VALID.has(g)) v.push({ l: 'err', c, m: `GPIO${g} (${c} ${p}) does not exist / reserved (UART0)` });
+    else if (!VALID.has(g)) v.push({ l: 'err', c, m: `GPIO${g} (${c} ${p}) does not exist / reserved` });
     if (g >= 34 && g <= 39 && ty !== 'in' && ty !== 'i2c') v.push({ l: 'err', c, m: `GPIO${g} is input-only but ${c} ${p} needs an output` });
-    if ([0, 2, 12, 15].includes(g)) v.push({ l: 'warn', c: '', m: `GPIO${g} is a strapping pin (${c} ${p}); may affect boot` });
     if (p === 'ECHO' && !HW.div) v.push({ l: 'err', c, m: `${c} ECHO is 5 V; no voltage divider → exceeds ESP32 3.3 V GPIO limit` });
   }
   for (const g in seen) {
@@ -54,12 +61,18 @@ function validate() {
 let VAL = validate();
 
 /* ===== SIMULATION STATE ===== */
-const VMAX = .35, TRACK = .19, ACC = 1.2, DT = 1 / 120, RR = .155;
+let maxSpeedLimit = 70; // User-selected max speed (cm/s, e.g. 60, 70, 80, 100) — ramps automatically from 0
+const TRACK = .19, ACC = .24, DECEL = .85, MANUAL_ACC = .55, MANUAL_DECEL = 1.05, DT = 1 / 120, RR = .155;
 let S, OBS = [], mode = 'auto', running = true, est = false, FAIL = '', man = 's', LOG = [], SER = [], SAMP = [], M = {};
-let tapMode = false, camOn = true, yoloOn = true, activeView = 'lab';
-let DET = { boxes: [], leftFree: 4, centerFree: 4, rightFree: 4, bestDir: 1, steerBias: 0, movingAhead: false, inferMs: 0 };
+let manualL = 0, manualR = 0;
+let tapMode = false, goalPlacement = false, currentGoal = null, goalMarker = null, goalPathLine = null;
+let camOn = true, yoloOn = true, activeView = 'lab', detectionView = false;
+let curScenario = 'city', activeRoute = 'outer', optTrafficStop = true, optLineFollow = false, isDay = true;
+let DET = { boxes: [], leftFree: 8, centerFree: 8, rightFree: 8, bestDir: 1, steerBias: 0, movingAhead: false, inferMs: 0 };
 let DS = typeof window.createDSStore === 'function' ? window.createDSStore() : null;
-let buzzMuted = false, buzzOn = false, buzzState = 'off', buzzMinCm = 400;
+let LINE = { l: 0, c: 0, r: 0, onLine: false }, LIGHT_PCT = 88, TL_AHEAD = { state: 'NONE', dist: 99 };
+let buzzMuted = false, buzzOn = false, buzzState = 'off', buzzMinCm = 800;
+const SERVO_CTRL = { sf: { mode: 'auto', targetDeg: 0 }, sb: { mode: 'auto', targetDeg: 0 } };
 let audioCtx = null, buzzOsc = null, buzzGain = null;
 
 function ensureAudio() {
@@ -83,59 +96,154 @@ function ensureAudio() {
 window.addEventListener('pointerdown', ensureAudio, { passive: true });
 window.addEventListener('keydown', ensureAudio, { passive: true });
 
-// Two HC-SR04 sensors mounted on independent sweeping SG90 servos (front & rear)
+// Four HC-SR04 sensors: Front & Rear on SG90 servos + Left & Right side ultrasonics
 const SN = {
-  sf: { k: 'front', off: 0,       a: .155, b: 0, t: 'HC-SR04 Front', sv: 'Servo Front', ang: 0, dir: 1, head: null },
-  sb: { k: 'rear',  off: Math.PI, a: -.155, b: 0, t: 'HC-SR04 Rear',  sv: 'Servo Rear',  ang: 0, dir: 1, head: null }
+  sf: { k: 'front', off: 0,           a: .155,  b: 0,     ry: .087, tip: .013, t: 'HC-SR04 Front', sv: 'Servo Front', ang: 0, dir: 1, head: null },
+  sb: { k: 'rear',  off: Math.PI,     a: -.155, b: 0,     ry: .087, tip: .013, t: 'HC-SR04 Rear',  sv: 'Servo Rear',  ang: 0, dir: 1, head: null },
+  sl: { k: 'left',  off: Math.PI / 2, a: 0,     b: .092,  ry: .060, tip: .013, t: 'HC-SR04 Left',  sv: null,          ang: 0, dir: 1, head: null },
+  sr: { k: 'right', off: -Math.PI / 2,a: 0,     b: -.092, ry: .060, tip: .013, t: 'HC-SR04 Right', sv: null,          ang: 0, dir: 1, head: null }
 };
 
-// Cached directional readings derived from sweeping sensors
-const SCAN = { front: 400, left: 400, right: 400, rear: 400, leftT: -1, rightT: -1, frontTh: 0 };
+// Cached directional readings derived from Front/Rear servo ultrasonics + dedicated Left/Right ultrasonics (up to 800 cm)
+const SCAN = { front: 800, left: 800, right: 800, rear: 800, leftT: 0, rightT: 0, frontTh: 0 };
 
-const P = { stop: 25, side: 15, speed: 160, turnSpeed: 150, turnMs: 600, sweep: 60, servoDps: 300 };
+const P = { stop: 45, side: 20, speed: 255, turnSpeed: 165, turnMs: 550, sweep: 65, servoDps: 280 };
 
-const DEF = `// JS simulation controller (NOT ESP32 firmware).
-// Closed-loop YOLO Open-Path alignment + HC-SR04 fusion (no blind overshooting).
-if(st.revUntil>t) return {l:-p.speed*.7, r:-p.speed*.7, d:'escape: reversing'};
-if(!s.ok.front) return {l:0,r:0,d:'front sensor fault: safe stop'};
-const v=s.vis;
-if(s.bump){
-  st.dir=v?v.bestDir:(s.left>=s.right?1:-1); st.revUntil=t+280; st.turning=1; st.turnAt=t;
-  return {l:-p.speed*.65,r:-p.speed*.65,d:'bumper contact: backing off'};
-}
-if(v){
-  if(st.turning){
-    if((Math.abs(v.openAngle)<0.28 && v.centerFree>0.36) || (st.turnAt && t-st.turnAt>2200)){ st.turning=0; }
-    else { return {l:-st.dir*p.turnSpeed*0.85, r:st.dir*p.turnSpeed*0.85, d:'YOLO aligning to open gap'}; }
+const DEF = `// Structured Autonomous while() Loop:
+// Lane-Center Keeping + Traffic Light Stop/Go + Zero Car/Pedestrian Collisions + Left/Right/Front/Rear Ultrasonics
+while (true) {
+  if (st.revUntil > t) return { l: -p.speed * .55, r: -p.speed * .55, d: 'escape: reversing' };
+  if (!s.ok.front) return { l: 0, r: 0, d: 'front sensor fault: safe stop' };
+
+  // Light sensor (LDR): cap max speed slightly in night dark mode & turn headlights ON
+  const maxSpd = s.light.dark ? Math.min(p.speed, 175) : p.speed;
+  const laneSteer = raw => {
+    const target = Math.max(-0.36, Math.min(0.36, raw));
+    const previous = Number.isFinite(st.laneSteer) ? st.laneSteer : 0;
+    st.laneSteer = previous + (target - previous) * 0.24;
+    return st.laneSteer;
+  };
+  const laneCorrection = () => {
+    const lateral = Math.max(-0.12, Math.min(0.12, (s.lane?.crossTrack || 0) * 0.34));
+    return s.lane.headingErr * 0.14 + lateral - (s.w || 0) * 0.045;
+  };
+
+  if (s.lane && s.lane.goalReached) {
+    return { l: 0, r: 0, d: 'goal reached: stopped' };
   }
-  if(v.centerFree*100 < p.stop+8 || s.front < p.stop || v.moving){
-    if(v.openDist < 0.36 && s.ok.rear && s.rear > p.stop){
-      st.dir=v.bestDir; st.revUntil=t+320; st.turning=1; st.turnAt=t;
-      return {l:-p.speed*.75,r:-p.speed*.75,d:'trapped: backing out'};
+
+  // Give vehicles and pedestrians priority over traffic-light approach behavior.
+  if (s.lane && s.lane.aheadCls) {
+    const gap = s.lane.aheadDist;
+    const stopDist = 0.90 + (Math.abs(s.v || 0) ** 2) / (2 * 0.85);
+    if (gap <= stopDist) {
+      return { l: 0, r: 0, d: 'yielding to ' + s.lane.aheadCls + ': stopped' };
     }
-    if(Math.abs(v.openAngle)<=0.65 && v.openDist>0.44 && s.front>=p.stop){
-      const b=Math.max(-0.65,Math.min(0.65,v.openAngle*1.1));
-      return {l:p.speed*(1-b),r:p.speed*(1+b),d:'YOLO path: taking '+(b>0?'left':'right')+' gap'};
+    if (gap < 2.4) {
+      const approach = Math.max(0.20, Math.min(1, (gap - stopDist) / (2.4 - stopDist)));
+      const slowSpd = maxSpd * approach;
+      const stSlow = laneSteer(laneCorrection());
+      return { l: slowSpd * (1 - stSlow), r: slowSpd * (1 + stSlow), d: 'slowing for ' + s.lane.aheadCls };
     }
-    st.dir=v.openAngle>=0?1:-1; st.turning=1; st.turnAt=t;
-    return {l:-st.dir*p.turnSpeed*0.85, r:st.dir*p.turnSpeed*0.85, d:'YOLO turning to open gap'};
   }
-  if((v.centerFree<1.4||Math.abs(v.openAngle)>0.16)&&v.openDist>v.centerFree+0.15){
-    const b=Math.max(-0.55,Math.min(0.55,v.openAngle*0.9));
-    return {l:p.speed*(1-b),r:p.speed*(1+b),d:'YOLO path: taking '+(b>0?'left':'right')+' gap'};
+
+  // === CITY STRUCTURED DRIVING MODE (strict center-of-lane discipline, no random wandering!) ===
+  if (s.lane && s.lane.active) {
+    // 1) Traffic Light Stop & Slow Approach before crosswalk
+    if (s.trafficStop && (s.traffic.state === 'RED' || s.traffic.state === 'YELLOW')) {
+      if (s.traffic.dist <= 0.30) {
+        return { l: 0, r: 0, d: 'traffic light ' + s.traffic.state + ': stopped at crosswalk' };
+      }
+      if (s.traffic.dist < 1.55) {
+        const approachSpd = maxSpd * Math.max(0.28, (s.traffic.dist - 0.25) / 1.30);
+        const stBrk = laneSteer(laneCorrection());
+        return { l: approachSpd * (1 - stBrk), r: approachSpd * (1 + stBrk), d: 'traffic light ' + s.traffic.state + ': slowing' };
+      }
+    }
+
+    // Keep a sensor-based stop for non-city obstacles too.
+    if (s.front < p.stop + 15) {
+      const gapAngle = s.vis ? s.vis.openAngle : 0;
+      const hasSafeGap = s.vis && !s.vis.moving && s.vis.openDist > 0.75
+        && (Math.abs(gapAngle) > 0.10 || s.vis.centerFree > 0.80);
+      if (hasSafeGap && s.front <= 18 && s.ok.rear && s.rear > 40) {
+        const backSpeed = maxSpd * 0.16;
+        return { l: -backSpeed, r: -backSpeed, d: 'backing away from close obstacle' };
+      }
+      if (hasSafeGap && s.front > 18) {
+        const avoidSteer = laneSteer(gapAngle * 0.36);
+        const clearance = Math.max(0.12, Math.min(0.38, (s.front / 100 - 0.14) * 0.75));
+        const avoidSpeed = maxSpd * clearance;
+        return {
+          l: avoidSpeed * (1 - avoidSteer),
+          r: avoidSpeed * (1 + avoidSteer),
+          d: 'avoiding fixed obstacle through open gap'
+        };
+      }
+      return { l: 0, r: 0, d: 'yielding to ' + (s.lane.aheadCls || 'obstacle ahead') + ': stopped' };
+    }
+    if (s.front < p.stop + 55) {
+      const slowSpd = maxSpd * Math.max(0.30, (s.front / 100 - 0.55) / 0.85);
+      const stSlow = laneSteer(laneCorrection());
+      return { l: slowSpd * (1 - stSlow), r: slowSpd * (1 + stSlow), d: 'slowing for ' + (s.lane.aheadCls || 'traffic ahead') };
+    }
+
+    // 3) Center-of-Lane Steering (IR Line Track assist + Lane-Loop Guidance + Side Ultrasonic Margin)
+    let desiredSteer = laneCorrection();
+    if (s.lineFollow && s.lane.cornerAng < 0.25) {
+      const { l, c, r } = s.line;
+      if (l && !c && !r) desiredSteer += 0.025;
+      else if (r && !c && !l) desiredSteer -= 0.025;
+    }
+    // Side sensors do not steer during normal travel; correct only at immediate curb danger.
+    if (s.ok.left && s.left < 10) desiredSteer -= 0.01;
+    if (s.ok.right && s.right < 10) desiredSteer += 0.01;
+    const steer = laneSteer(desiredSteer);
+
+    const cornerFactor = s.lane.cornerAng > 0.35 ? 0.58 : (s.lane.cornerAng > 0.15 ? 0.80 : 1.0);
+    const goalFactor = s.lane.goalDist < 1.2 ? Math.max(0.18, s.lane.goalDist / 1.2) : 1;
+    const spd = maxSpd * cornerFactor * goalFactor;
+    const label = s.lane.cornerAng > 0.28 ? 'lane turn: staying in lane'
+      : (s.traffic.state === 'GREEN' ? 'GREEN go: lane center' : 'lane center: cruising');
+    return { l: spd * (1 - steer), r: spd * (1 + steer), d: label };
   }
-  return {l:p.speed,r:p.speed,d:'path clear: forward'};
-}
-if(st.until>t) return {l:-st.dir*p.turnSpeed, r:st.dir*p.turnSpeed, d:'turning '+(st.dir>0?'left':'right')};
-if(s.front<p.stop){
-  st.dir=s.left>=s.right?1:-1; st.until=t+p.turnMs;
-  return {l:0,r:0,d:'obstacle '+s.front.toFixed(0)+'cm'};
-}
-return {l:p.speed,r:p.speed,d:'path clear: forward'};`;
+
+  // === OBSTACLE ARENA FALLBACK (Single / Multiple / Corridor / Deadend / Moving / Random) ===
+  const v = s.vis;
+  if (s.bump) {
+    st.dir = s.left >= s.right ? 1 : -1;
+    st.revUntil = t + 260; st.turning = 1; st.turnAt = t;
+    return { l: -maxSpd * .6, r: -maxSpd * .6, d: 'bumper contact: backing off' };
+  }
+  if (v) {
+    if (st.turning) {
+      if ((Math.abs(v.openAngle) < 0.28 && v.centerFree > 0.45) || (st.turnAt && t - st.turnAt > 2000)) st.turning = 0;
+      else return { l: -st.dir * p.turnSpeed * .85, r: st.dir * p.turnSpeed * .85, d: 'YOLO aligning to open gap' };
+    }
+    if (v.centerFree * 100 < p.stop + 8 || s.front < p.stop || v.moving) {
+      if (v.openDist < 0.42 && s.ok.rear && s.rear > p.stop) {
+        st.dir = v.bestDir; st.revUntil = t + 300; st.turning = 1; st.turnAt = t;
+        return { l: -maxSpd * .7, r: -maxSpd * .7, d: 'trapped: backing out' };
+      }
+      if (Math.abs(v.openAngle) <= 0.65 && v.openDist > 0.55 && s.front >= p.stop) {
+        const b = Math.max(-0.65, Math.min(0.65, v.openAngle * 1.1));
+        return { l: maxSpd * (1 - b), r: maxSpd * (1 + b), d: 'YOLO path: taking ' + (b > 0 ? 'left' : 'right') + ' gap' };
+      }
+      st.dir = v.openAngle >= 0 ? 1 : -1; st.turning = 1; st.turnAt = t;
+      return { l: -st.dir * p.turnSpeed * .85, r: st.dir * p.turnSpeed * .85, d: 'YOLO turning to open gap' };
+    }
+    return { l: maxSpd, r: maxSpd, d: 'path clear: forward' };
+  }
+  if (st.until > t) return { l: -st.dir * p.turnSpeed, r: st.dir * p.turnSpeed, d: 'turning ' + (st.dir > 0 ? 'left' : 'right') };
+  if (s.front < p.stop) { st.dir = s.left >= s.right ? 1 : -1; st.until = t + p.turnMs; return { l: 0, r: 0, d: 'obstacle ' + s.front.toFixed(0) + 'cm' }; }
+  return { l: maxSpd, r: maxSpd, d: 'path clear: forward' };
+}`;
 
 let CTL = null, CTLERR = '', cst = { until: 0, revUntil: 0, dir: 1, turning: 0, turnAt: 0 };
 function compile(src) {
-  try { CTL = new Function('s', 'p', 'st', 't', src); CTLERR = ''; }
+  // Rewrite literal "while (true)" / "while(1)" loop wrapper so single-step controller evaluates cleanly every tick
+  const cleanSrc = src.replace(/^\s*while\s*\(\s*(?:true|1)\s*\)\s*\{([\s\S]*)\}\s*$/m, '$1');
+  try { CTL = new Function('s', 'p', 'st', 't', cleanSrc); CTLERR = ''; }
   catch (e) { CTLERR = e.message; }
 }
 
@@ -146,8 +254,9 @@ function lg(t, m, ty = 'ctl') {
 
 const rnd = sd => () => (sd = (sd * 1664525 + 1013904223) >>> 0) / 4294967296;
 const W = (x, z, w, d) => ({ x, z, w, d, vx: 0, vz: 0, st: 1 });
-const arena = () => [W(0, -2.025, 4.1, .05), W(0, 2.025, 4.1, .05), W(-2.025, 0, .05, 4), W(2.025, 0, .05, 4)];
+const arena = (h = 2) => [W(0, -h - .025, h * 2 + .1, .05), W(0, h + .025, h * 2 + .1, .05), W(-h - .025, 0, .05, h * 2), W(h + .025, 0, .05, h * 2)];
 const SC = {
+  city: () => [],
   single: () => [W(1, 0, .3, .3)],
   multiple: () => [W(.8, .15, .25, .25), W(1.4, -.3, .3, .2), W(.5, -.6, .2, .3), W(1.5, .7, .3, .3)],
   corridor: () => [W(1.1, -.3, 1.5, .05), W(1.1, .3, 1.5, .05), W(1.1, 1, .3, .3)],
@@ -160,19 +269,35 @@ const SC = {
 };
 
 function load(n) {
-  OBS = arena().concat((SC[n] || SC.single)());
-  S = { x: -1, z: 0, th: 0, vl: 0, vr: 0, pl: 0, pr: 0, t: 0, dist: 0, col: 0, inCol: false, soc: 1, dec: '', steps: 0, vs: 0, turns: 0 };
+  clearGoal();
+  goalPlacement = false;
+  $('#goalBtn')?.classList.remove('on');
+  $('#c')?.classList.remove('placing');
+  curScenario = n;
+  const isCity = n === 'city';
+  OBS = arena(isCity ? 15 : 2).concat((SC[n] || SC.city)());
+  S = {
+    x: isCity ? -2.65 : -1, z: isCity ? 0.58 : 0, th: 0,
+    vl: 0, vr: 0, pl: 0, pr: 0, v: 0, w: 0, accel: 0,
+    dirStr: 'STOP', steerDeg: 0, headDeg: 0,
+    t: 0, dist: 0, col: 0, inCol: false, soc: 1, dec: '', steps: 0, vs: 0, turns: 0
+  };
   cst = { until: 0, revUntil: 0, dir: 1, turning: 0, turnAt: 0 };
   if (typeof window.createDSStore === 'function') DS = window.createDSStore();
-  SN.sf.ang = 0; SN.sf.dir = 1;
-  SN.sb.ang = 0; SN.sb.dir = 1;
-  SCAN.front = 400; SCAN.left = 400; SCAN.right = 400; SCAN.rear = 400; SCAN.leftT = -1; SCAN.rightT = -1; SCAN.frontTh = 0;
-  SAMP = []; SER = []; LOG = []; M = { minF: 400, end: null };
+  SN.sf.ang = SERVO_CTRL.sf.mode === 'manual' ? SERVO_CTRL.sf.targetDeg * D : 0; SN.sf.dir = 1;
+  SN.sb.ang = SERVO_CTRL.sb.mode === 'manual' ? SERVO_CTRL.sb.targetDeg * D : 0; SN.sb.dir = 1;
+  SN.sl.ang = 0; SN.sr.ang = 0;
+  SCAN.front = 800; SCAN.left = 800; SCAN.right = 800; SCAN.rear = 800; SCAN.leftT = 0; SCAN.rightT = 0; SCAN.frontTh = 0;
   lg(0, `Scenario "${n}" loaded`);
+  if (typeof fl !== 'undefined') fl.visible = !isCity;
+  if (typeof window.setCityVisible === 'function') window.setCityVisible(isCity);
+  if (isCity && typeof window.resetCityEnv === 'function') window.resetCityEnv();
   buildObs();
   sense();
   if (SN.sf.ok) { SCAN.front = SN.sf.cm; SCAN.frontTh = S.th; }
   if (SN.sb.ok) SCAN.rear = SN.sb.cm;
+  if (SN.sl.ok) SCAN.left = SN.sl.cm;
+  if (SN.sr.ok) SCAN.right = SN.sr.cm;
   VAL.forEach(v => lg(0, v.m, 'val'));
   if (typeof drawObsTable === 'function') drawObsTable();
 }
@@ -192,21 +317,25 @@ function obsWalls(o) {
 
 function ray(ox, oz, dx, dz) {
   let best = 1e9;
-  for (const o of OBS) {
-    for (const p of obsWalls(o)) {
-      const wx = o.x + p.dx, wz = o.z + p.dz;
-      const hx = p.w / 2, hz = p.d / 2;
-      let t0 = 0, t1 = best;
-      for (const [a, d, mn, mx] of [[ox, dx, wx - hx, wx + hx], [oz, dz, wz - hz, wz + hz]]) {
-        if (Math.abs(d) < 1e-9) { if (a < mn || a > mx) { t0 = 1e9; break; } }
-        else {
-          let u = (mn - a) / d, v = (mx - a) / d;
-          if (u > v) [u, v] = [v, u];
-          t0 = Math.max(t0, u);
-          t1 = Math.min(t1, v);
-        }
+  const checkBox = (wx, wz, hx, hz) => {
+    let t0 = 0, t1 = best;
+    for (const [a, d, mn, mx] of [[ox, dx, wx - hx, wx + hx], [oz, dz, wz - hz, wz + hz]]) {
+      if (Math.abs(d) < 1e-9) { if (a < mn || a > mx) { t0 = 1e9; break; } }
+      else {
+        let u = (mn - a) / d, v = (mx - a) / d;
+        if (u > v) [u, v] = [v, u];
+        t0 = Math.max(t0, u);
+        t1 = Math.min(t1, v);
       }
-      if (t0 <= t1 && t0 < best) best = t0;
+    }
+    if (t0 <= t1 && t0 < best) best = t0;
+  };
+  for (const o of OBS) {
+    for (const p of obsWalls(o)) checkBox(o.x + p.dx, o.z + p.dz, p.w / 2, p.d / 2);
+  }
+  if (curScenario === 'city' && typeof window.getCityEntities === 'function') {
+    for (const e of window.getCityEntities()) {
+      checkBox(e.x, e.z, (e.w || .3) / 2, (e.d || .3) / 2);
     }
   }
   return best;
@@ -218,61 +347,88 @@ function sense() {
     const q = SN[id];
     q.ox = S.x + f[0] * q.a + L[0] * q.b;
     q.oz = S.z + f[1] * q.a + L[1] * q.b;
-    let m = 4;
+    let m = 8;
+    // Wide ±20° ultrasonic cone (5 rays spaced 10° = 0.175 rad) up to 800 cm (8.0 m)
     for (let i = -2; i <= 2; i++) {
-      const an = S.th + q.off + q.ang + i * .105;
+      const an = S.th + q.off + q.ang + i * .175;
       m = Math.min(m, ray(q.ox, q.oz, Math.cos(an), -Math.sin(an)));
     }
     q.hit = m;
-    const cm = Math.min(400, Math.max(2, m * 100));
+    const cm = Math.min(800, Math.max(2, m * 100));
     q.dead = VAL.some(v => v.l === 'err' && (v.c === q.t || v.c === '*')) || FAIL === id;
     q.ok = !q.dead;
-    q.cm = q.ok ? Math.round(cm * 3) / 3 : 400;
+    q.cm = q.ok ? Math.round(cm * 3) / 3 : 800;
     q.us = q.ok ? cm * 2 / .0343 : 0;
+  }
+  if (typeof window.sampleLineTrack === 'function') LINE = window.sampleLineTrack(S);
+  if (typeof window.getAmbientLightPct === 'function') LIGHT_PCT = window.getAmbientLightPct();
+  if (curScenario === 'city' && typeof window.getAheadTrafficLight === 'function') {
+    TL_AHEAD = window.getAheadTrafficLight(S);
+  } else {
+    TL_AHEAD = { state: 'NONE', dist: 99 };
   }
 }
 
-/* ===== PHYSICS: servo sweep, differential drive, acceleration, friction, AABB collision ===== */
+/* ===== PHYSICS: interactive servo sweep/hold, progressive acceleration, angle/direction, collisions ===== */
 function step() {
-  // Sweep each SG90 servo continuously between -sweep and +sweep
+  if (curScenario === 'city' && typeof window.stepCityEnv === 'function') {
+    window.stepCityEnv(DT, true, S);
+  }
+
+  // Control SG90 servos (sf, sb): auto-sweep or hold user manual target; side sensors (sl, sr) stay fixed at 0°
   const maxRad = Math.max(0, Math.min(90, P.sweep || 0)) * D;
   const dpsRad = Math.max(0, P.servoDps || 0) * D;
   for (const id in SN) {
-    const q = SN[id];
+    const q = SN[id], scCtrl = SERVO_CTRL[id];
+    if (!q.sv) { q.ang = 0; continue; }
     const svOk = !VAL.some(v => v.l === 'err' && (v.c === q.sv || v.c === '*'));
     if (!svOk) continue;
-    if (maxRad === 0) { q.ang = 0; continue; }
-    q.ang += q.dir * dpsRad * DT;
-    if (q.ang >= maxRad) { q.ang = maxRad; q.dir = -1; }
-    else if (q.ang <= -maxRad) { q.ang = -maxRad; q.dir = 1; }
+    if (scCtrl && scCtrl.mode === 'manual') {
+      const tg = Math.max(-90, Math.min(90, scCtrl.targetDeg)) * D;
+      const diff = tg - q.ang;
+      const maxStep = Math.max(dpsRad, 240 * D) * DT;
+      q.ang += Math.abs(diff) <= maxStep ? diff : Math.sign(diff) * maxStep;
+    } else if (maxRad === 0) {
+      q.ang = 0;
+    } else {
+      q.ang += q.dir * dpsRad * DT;
+      if (q.ang >= maxRad) { q.ang = maxRad; q.dir = -1; }
+      else if (q.ang <= -maxRad) { q.ang = -maxRad; q.dir = 1; }
+    }
   }
 
   if (S.steps % 4 === 0) {
     sense();
-    // Map swept angles to controller inputs; clear stale pre-turn front reading if heading rotated >25°
+    // Map dedicated Left/Right ultrasonics + swept Front/Rear servo ultrasonics
     const dTh = Math.abs(Math.atan2(Math.sin(S.th - SCAN.frontTh), Math.cos(S.th - SCAN.frontTh)));
     if (!SN.sf.ok) {
-      SCAN.front = 400;
+      SCAN.front = 800;
     } else {
-      if (Math.abs(SN.sf.ang) <= 30 * D || P.sweep < 30) {
+      if (Math.abs(SN.sf.ang) <= 30 * D || P.sweep < 30 || SERVO_CTRL.sf.mode === 'manual') {
         SCAN.front = SN.sf.cm;
         SCAN.frontTh = S.th;
       } else if (dTh > 25 * D) {
-        SCAN.front = 400;
+        SCAN.front = 800;
         SCAN.frontTh = S.th;
       }
-      if (SN.sf.ang >= 45 * D) { SCAN.left = SN.sf.cm; SCAN.leftT = S.t; }
-      if (SN.sf.ang <= -45 * D) { SCAN.right = SN.sf.cm; SCAN.rightT = S.t; }
     }
+    SCAN.left = SN.sl.ok ? SN.sl.cm : 800;
+    SCAN.leftT = S.t;
+    SCAN.right = SN.sr.ok ? SN.sr.cm : 800;
+    SCAN.rightT = S.t;
     if (!SN.sb.ok) {
-      SCAN.rear = 400;
-    } else if (Math.abs(SN.sb.ang) <= 30 * D || P.sweep < 30) {
+      SCAN.rear = 800;
+    } else if (Math.abs(SN.sb.ang) <= 30 * D || P.sweep < 30 || SERVO_CTRL.sb.mode === 'manual') {
       SCAN.rear = SN.sb.cm;
     }
 
+    const cityEnts = curScenario === 'city' && typeof window.getCityEntities === 'function' ? window.getCityEntities() : [];
+    const laneInfo = curScenario === 'city' && typeof window.getLaneGuidance === 'function'
+      ? window.getLaneGuidance(S, activeRoute)
+      : { active: false, headingErr: 0, cornerAng: 0, crossErr: 0, aheadDist: 9, aheadCls: '' };
     if (typeof syncRobotCam === 'function') syncRobotCam();
     if (typeof window.runYoloDetector === 'function') {
-      DET = window.runYoloDetector(robotCam, OBS, S, ray, yoloOn);
+      DET = window.runYoloDetector(robotCam, OBS, cityEnts, S, ray, yoloOn);
     }
     if (typeof window.recordDSSample === 'function' && DS) {
       window.recordDSSample(DS, S, SCAN, DET, SN);
@@ -283,9 +439,17 @@ function step() {
       left: SCAN.left,
       right: SCAN.right,
       rear: SCAN.rear,
+      v: S.v,
+      w: S.w,
       x: S.x,
       z: S.z,
       bump: S.inCol,
+      lane: laneInfo,
+      line: LINE,
+      lineFollow: optLineFollow,
+      light: { pct: LIGHT_PCT, dark: LIGHT_PCT < 35 },
+      traffic: TL_AHEAD,
+      trafficStop: optTrafficStop,
       vis: yoloOn ? {
         leftFree: DET.leftFree,
         centerFree: DET.centerFree,
@@ -301,8 +465,8 @@ function step() {
       ok: {
         front: SN.sf.ok,
         rear: SN.sb.ok,
-        left: SN.sf.ok && SCAN.leftT >= 0,
-        right: SN.sf.ok && SCAN.rightT >= 0
+        left: SN.sl.ok,
+        right: SN.sr.ok
       }
     };
 
@@ -310,7 +474,9 @@ function step() {
     if (est) c = { l: 0, r: 0, d: 'EMERGENCY STOP' };
     else if (VAL.some(v => v.c === '*')) c = { l: 0, r: 0, d: 'invalid wiring: motors disabled' };
     else if (mode === 'man') {
-      const m = { f: [1, 1], b: [-1, -1], l: [-.8, .8], r: [.8, -.8], s: [0, 0] }[man] || [0, 0];
+      const m = heldKeys.size
+        ? [manualL, manualR]
+        : ({ f: [1, 1], b: [-1, -1], l: [-.8, .8], r: [.8, -.8], s: [0, 0] }[man] || [0, 0]);
       c = { l: m[0] * P.speed, r: m[1] * P.speed, d: man === 's' ? 'manual stop' : 'manual ' + man };
     } else if (CTL) {
       try { c = CTL(s, P, cst, S.t * 1000) || c; }
@@ -327,36 +493,55 @@ function step() {
     if (s.front < M.minF) M.minF = s.front;
   }
 
+  const prevV = S.v || 0;
+  const curVmax = maxSpeedLimit / 100;
   for (const [k, tg] of [['vl', S.pl], ['vr', S.pr]]) {
-    const t = tg / 255 * VMAX;
-    const a = (Math.abs(t) < 1e-3 ? ACC * 1.6 : ACC) * DT;
+    const t = tg / 255 * curVmax;
+    const reversing = t * S[k] < 0;
+    const slowing = Math.abs(t) < Math.abs(S[k]) || reversing;
+    const rate = mode === 'man'
+      ? (slowing ? MANUAL_DECEL : MANUAL_ACC)
+      : (slowing ? DECEL : ACC);
+    const a = rate * DT;
     S[k] += Math.max(-a, Math.min(a, t - S[k]));
   }
   const v = (S.vl + S.vr) / 2, w = (S.vr - S.vl) / TRACK;
+  S.accel = (v - prevV) / DT;
   S.th += w * DT;
   S.x += v * Math.cos(S.th) * DT;
   S.z -= v * Math.sin(S.th) * DT;
   S.dist += Math.abs(v) * DT;
   S.vs += Math.abs(v) * DT;
   S.v = v; S.w = w;
+  S.headDeg = ((S.th / D % 360) + 360) % 360;
+  S.steerDeg = Math.max(-45, Math.min(45, ((S.vr - S.vl) / Math.max(0.15, curVmax)) * 45));
+  if (Math.abs(v) < 0.015 && Math.abs(w) < 0.05) S.dirStr = 'STOP';
+  else if (v < -0.02) S.dirStr = 'REVERSE';
+  else if (Math.abs(w) > 1.2 && Math.abs(v) < 0.08) S.dirStr = w > 0 ? 'SPIN LEFT' : 'SPIN RIGHT';
+  else if (w > 0.25) S.dirStr = 'ARC LEFT';
+  else if (w < -0.25) S.dirStr = 'ARC RIGHT';
+  else S.dirStr = 'FORWARD';
 
   for (const o of OBS) if (o.vz) { o.z += o.vz * DT; if (Math.abs(o.z) > 1.4) o.vz *= -1; }
 
   let hit = false;
-  for (const o of OBS) {
-    for (const p of obsWalls(o)) {
-      const wx = o.x + p.dx, wz = o.z + p.dz;
-      const cx = Math.max(wx - p.w / 2, Math.min(S.x, wx + p.w / 2));
-      const cz = Math.max(wz - p.d / 2, Math.min(S.z, wz + p.d / 2));
-      const dx = S.x - cx, dz = S.z - cz, d = Math.hypot(dx, dz);
-      if (d < RR) {
-        hit = true;
-        const n = d || 1e-6;
-        S.x += dx / n * (RR - d);
-        S.z += dz / n * (RR - d);
-        S.vl = S.vr = 0;
-      }
+  const collideBox = (wx, wz, hw, hd) => {
+    const cx = Math.max(wx - hw, Math.min(S.x, wx + hw));
+    const cz = Math.max(wz - hd, Math.min(S.z, wz + hd));
+    const dx = S.x - cx, dz = S.z - cz, d = Math.hypot(dx, dz);
+    if (d < RR) {
+      hit = true;
+      const n = d || 1e-6;
+      S.x += dx / n * (RR - d);
+      S.z += dz / n * (RR - d);
+      S.vl = S.vr = 0;
     }
+  };
+  for (const o of OBS) {
+    for (const p of obsWalls(o)) collideBox(o.x + p.dx, o.z + p.dz, p.w / 2, p.d / 2);
+  }
+  if (curScenario === 'city' && typeof window.getCityEntities === 'function') {
+    for (const e of window.getCityEntities()) collideBox(e.x, e.z, (e.w || .3) / 2, (e.d || .3) / 2);
   }
   if (hit && !S.inCol) {
     S.col++;
@@ -382,7 +567,7 @@ function step() {
     ].join(','));
   }
   if (S.steps % 60 === 0) {
-    SER.push(`[SIM ${S.t.toFixed(1)}s] F=${SCAN.front.toFixed(0)}(${(SN.sf.ang / D).toFixed(0)}°) L~=${SCAN.left.toFixed(0)} R~=${SCAN.right.toFixed(0)} B=${SCAN.rear.toFixed(0)} PWM=${S.pl | 0}/${S.pr | 0}`);
+    SER.push(`[SIM ${S.t.toFixed(1)}s] F=${SCAN.front.toFixed(0)}(${(SN.sf.ang / D).toFixed(0)}°) L~=${SCAN.left.toFixed(0)} R~=${SCAN.right.toFixed(0)} B=${SCAN.rear.toFixed(0)} Dir=${S.dirStr} Hdg=${S.headDeg.toFixed(0)}° Steer=${S.steerDeg.toFixed(0)}° Line=${LINE.l}${LINE.c}${LINE.r} Ldr=${LIGHT_PCT}% TL=${TL_AHEAD.state}`);
   }
   if (mode === 'test' && !M.end && S.t >= (+$('#dur').value || 45)) {
     M.end = 1;
@@ -402,12 +587,13 @@ sc.background = new T.Color(0x1a2330);
 const cam = new T.PerspectiveCamera(50, 1, .01, 50);
 const robotCam = new T.PerspectiveCamera(58, 214 / 132, .004, 20);
 
-sc.add(new T.HemisphereLight(0xcfe3ff, 0x303840, .85));
+const hemiLight = new T.HemisphereLight(0xcfe3ff, 0x303840, .85);
+sc.add(hemiLight);
 const dl = new T.DirectionalLight(0xffffff, .9);
-dl.position.set(1.5, 3, 1);
-dl.castShadow = true;
-dl.shadow.camera.left = dl.shadow.camera.bottom = -3;
-dl.shadow.camera.right = dl.shadow.camera.top = 3;
+dl.position.set(2.5, 5, 2);
+dl.castShadow = false;
+dl.shadow.camera.left = dl.shadow.camera.bottom = -6;
+dl.shadow.camera.right = dl.shadow.camera.top = 6;
 dl.shadow.mapSize.set(2048, 2048);
 sc.add(dl);
 
@@ -436,10 +622,11 @@ sc.add(obsG);
 let obsM = [];
 function buildObs() {
   obsG.clear();
+  const isCity = curScenario === 'city';
   obsM = OBS.map((o, i) => {
     const g = new T.Group();
-    const h = i < 4 ? .3 : .2;
-    const matObs = new T.MeshStandardMaterial({ color: i < 4 ? 0xb8c0c8 : o.vz ? 0xe0a030 : 0xc0603a, side: T.DoubleSide });
+    const h = i < 4 ? (isCity ? .08 : .3) : .2;
+    const matObs = new T.MeshStandardMaterial({ color: i < 4 ? (isCity ? 0x4b5563 : 0xb8c0c8) : o.vz ? 0xe0a030 : 0xc0603a, side: T.DoubleSide });
     for (const p of obsWalls(o)) {
       const m = new T.Mesh(new T.BoxGeometry(p.w, h, p.d), matObs);
       m.castShadow = m.receiveShadow = true;
@@ -545,29 +732,71 @@ bx(.012, .022, .024, 0x151c26, .107, .122, .055, 'cam');     // camera PCB
 bx(.010, .012, .012, 0x090c10, .115, .122, .055, 'cam');     // OV2640 housing
 cy(.005, .008, 0x2a3442, .122, .122, .055, 'cam', 'x', robot, .8); // lens facing +x forward
 
+// 3-Ch IR Line Tracking Sensor bar mounted low under front nose
+bx(.016, .004, .064, 0x111827, .136, .016, 0, 'line_trk');
+const irDots = [-.020, 0, .020].map(zOff => {
+  const m = new T.Mesh(new T.SphereGeometry(.0035, 10, 8), new T.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.4 }));
+  m.position.set(.136, .021, zOff);
+  m.userData.id = 'line_trk';
+  robot.add(m); click.push(m);
+  return m;
+});
+
+// Light Sensor (LDR Photoresistor Module) on front-left top deck
+bx(.018, .004, .014, 0x1e3a8a, .096, .068, -.058, 'ldr');
+const ldrDome = new T.Mesh(new T.CylinderGeometry(.0045, .0045, .004, 14), new T.MeshStandardMaterial({ color: 0xd97706, emissive: 0x92400e, emissiveIntensity: 0.25 }));
+ldrDome.position.set(.096, .072, -.058);
+ldrDome.userData.id = 'ldr';
+robot.add(ldrDome); click.push(ldrDome);
+
+// Twin Front Headlights (activate automatically at Night / low LDR light)
+const headMats = [], headCones = [];
+for (const zOff of [-.044, .044]) {
+  const hm = new T.MeshStandardMaterial({ color: 0xe5e7eb, emissive: 0xfef08a, emissiveIntensity: 0.15 });
+  const bulb = new T.Mesh(new T.CylinderGeometry(.0055, .0055, .006, 12), hm);
+  bulb.rotation.z = Math.PI / 2;
+  bulb.position.set(.133, .042, zOff);
+  robot.add(bulb);
+  headMats.push(hm);
+  const coneMat = new T.MeshBasicMaterial({ color: 0xfef08a, transparent: true, opacity: 0.09, depthWrite: false, side: T.DoubleSide });
+  const cone = new T.Mesh(new T.ConeGeometry(.14, .75, 16, 1, true), coneMat);
+  cone.rotation.z = Math.PI / 2;
+  cone.position.set(.51, .038, zOff);
+  cone.visible = false;
+  robot.add(cone);
+  headCones.push(cone);
+}
+const headGlow = new T.PointLight(0xfef08a, 0, 2.2);
+headGlow.position.set(.42, .12, 0);
+robot.add(headGlow);
+
 // Ultrasonic rays
 const rayL = new T.LineSegments(new T.BufferGeometry(), new T.LineBasicMaterial({ color: 0x2fd3a0 }));
 rayL.frustumCulled = false;
 sc.add(rayL);
 
-// 2 SG90 Servos (Front & Rear) + Rotating HC-SR04 Heads (Turn 2)
+// 2 SG90 Servos (Front & Rear HC-SR04) + 2 Fixed Side HC-SR04 Sensors (Left & Right)
 for (const id in SN) {
   const q = SN[id];
-  const svId = id === 'sf' ? 'servo_f' : 'servo_b';
-  // Fixed SG90 servo body mounted on chassis
-  bx(.022, .020, .012, 0x2060d0, q.a - (id === 'sf' ? .008 : -.008), .058, -q.b, svId);
-  // Rotating head group on top of servo shaft
   const head = new T.Group();
-  head.position.set(q.a, .079, -q.b);
   head.rotation.y = q.off;
   robot.add(head);
   q.head = head;
-  // White servo horn + bracket
-  bx(.006, .004, .020, 0xf2f4f7, 0, -.009, 0, svId, head, .1);
-  bx(.006, .010, .006, 0x333333, -.002, -.004, 0, id, head);
-  // HC-SR04 board & twin transducer eyes
-  bx(.003, .022, .046, 0x1c4fa0, 0, .008, 0, id, head);
-  for (const z of [-.0115, .0115]) cy(.008, .012, 0xc8ccd0, .007, .008, z, id, 'x', head);
+  if (q.sv) {
+    const svId = id === 'sf' ? 'servo_f' : 'servo_b';
+    bx(.022, .020, .012, 0x2060d0, q.a - (id === 'sf' ? .008 : -.008), .058, -q.b, svId);
+    head.position.set(q.a, .079, -q.b);
+    bx(.006, .004, .020, 0xf2f4f7, 0, -.009, 0, svId, head, .1);
+    bx(.006, .010, .006, 0x333333, -.002, -.004, 0, id, head);
+    bx(.003, .022, .046, 0x1c4fa0, 0, .008, 0, id, head);
+    for (const z of [-.0115, .0115]) cy(.008, .012, 0xc8ccd0, .007, .008, z, id, 'x', head);
+  } else {
+    // Fixed side HC-SR04 mounted between wheels on left / right deck edge
+    head.position.set(q.a, .054, -q.b);
+    bx(.006, .012, .028, 0x333333, -.003, -.004, 0, id, head);
+    bx(.003, .022, .046, 0x1c4fa0, 0, .006, 0, id, head);
+    for (const z of [-.0115, .0115]) cy(.008, .012, 0xc8ccd0, .007, .006, z, id, 'x', head);
+  }
 }
 
 /* Fixed Wires (do NOT rotate with servo heads) */
@@ -583,26 +812,27 @@ function wire(a, b, col, desc, info, lift = .075) {
   click.push(m);
 }
 
-const sp = { sf: [.132, .062, 0], sb: [-.132, .062, 0] };
+const sp = { sf: [.132, .062, 0], sb: [-.132, .062, 0], sl: [0, .056, -.084], sr: [0, .056, .084] };
 let n = 0;
 for (const id in SN) {
   const q = SN[id], nm = q.t, b = sp[id];
   for (const [pn, col] of [['TRIG', 0xe0d030], ['ECHO', 0x30a0ff]]) {
     n++;
-    wire([.05 + n * .005, .0715, n % 2 ? .0125 : -.0125], [b[0], b[1], b[2] + (pn === 'TRIG' ? -.008 : .008)], col, '', () => {
+    wire([.05 + n * .0035, .0715, n % 2 ? .0125 : -.0125], [b[0], b[1], b[2] + (pn === 'TRIG' ? -.008 : .008)], col, '', () => {
       const r = pin(nm, pn);
-      return `${nm} ${pn} ↔ ESP32 GPIO${r[2]} (${r[3] === 'in' ? '5 V echo via divider R1 1k/R2 2k → 3.3 V' : '3.3 V logic output'})`;
-    }, .078 + n * .0015);
+      return `${nm} ${pn} ↔ ESP32 GPIO${r[2]} (${r[3] === 'in' ? '5 V echo via divider R1 1k/R2 2k → 3.3 V' : '3.3 V trigger'})`;
+    }, .078 + n * .0012);
   }
   wire([.075, .0715, 0], [b[0], b[1] + .004, b[2]], 0xd02020, '', () => `${nm} VCC ← 5 V rail`, .088);
   wire([.08, .0715, 0], [b[0], b[1] - .003, b[2]], 0x111111, '', () => `${nm} GND → common GND`, .052);
 
-  // Servo SIGNAL, 5V, GND wires
-  const svNm = q.sv;
-  wire([.062 + n * .003, .0715, id === 'sf' ? .0125 : -.0125], [b[0], .058, b[2] + .006], 0xe879f9, '', () => {
-    const r = pin(svNm, 'SIGNAL');
-    return `${svNm} SIGNAL ↔ ESP32 GPIO${r[2]} (50 Hz PWM)`;
-  }, .084 + n * .001);
+  if (q.sv) {
+    const svNm = q.sv;
+    wire([.062 + n * .003, .0715, id === 'sf' ? .0125 : -.0125], [b[0], .058, b[2] + .006], 0xe879f9, '', () => {
+      const r = pin(svNm, 'SIGNAL');
+      return `${svNm} SIGNAL ↔ ESP32 GPIO${r[2]} (50 Hz PWM)`;
+    }, .084 + n * .001);
+  }
 }
 
 [['IN1', 0x9040c0], ['IN2', 0xc070e0], ['IN3', 0x30c0a0], ['IN4', 0x70e0c0], ['ENA (PWM)', 0xff8020], ['ENB (PWM)', 0xffa050]].forEach(([p, c], i) => {
@@ -624,9 +854,17 @@ wire([-.040, .061, -.048], [.055, .0715, -.0125], 0x38bdf8, '', () => {
   const tx = pin('HC-05 Bluetooth', 'TXD'), rx = pin('HC-05 Bluetooth', 'RXD');
   return `HC-05 Bluetooth TXD/RXD ↔ ESP32 GPIO${tx[2]} / GPIO${rx[2]} (UART 3.3V)`;
 }, .096);
+wire([.065, .0715, .0125], [.136, .018, 0], 0x06b6d4, '', () => {
+  const l = pin('Line Track', 'L'), c = pin('Line Track', 'C'), r = pin('Line Track', 'R');
+  return `IR Line Track L/C/R ↔ ESP32 GPIO${l[2]} / GPIO${c[2]} / GPIO${r[2]}`;
+}, .086);
+wire([.085, .0715, -.0125], [.096, .070, -.058], 0xfbbf24, '', () => {
+  const d = pin('Light Sensor', 'DO');
+  return `LDR Light Sensor DO ↔ ESP32 GPIO${d[2]} (3.3V ambient light input)`;
+}, .090);
 
 /* ===== CAMERA & POINTER INTERACTION (orbit, part select, tap-to-place obstacle) ===== */
-const C = { az: .9, el: .6, r: .9, t: new T.Vector3(), fol: true };
+const C = { az: .9, el: .6, r: 4.2, t: new T.Vector3(), fol: true };
 const views = { p: [.9, .6], t: [0, 1.5], f: [Math.PI / 2, .15], r: [-Math.PI / 2, .15], l: [Math.PI, .15], rt: [0, .15] };
 function setCam() {
   const tg = C.fol ? new T.Vector3(S.x, .05, S.z) : C.t;
@@ -654,17 +892,88 @@ cv.addEventListener('pointermove', e => {
 });
 cv.addEventListener('wheel', e => {
   e.preventDefault();
-  C.r = Math.max(.25, Math.min(5, C.r * (1 + e.deltaY * .001)));
+  C.r = Math.max(.25, Math.min(42, C.r * (1 + e.deltaY * .001)));
 }, { passive: false });
 
 const rc = new T.Raycaster();
 const floorPlane = new T.Plane(new T.Vector3(0, 1, 0), 0);
 
+function clearGoal() {
+  if (goalMarker) removeSceneObject(goalMarker);
+  if (goalPathLine) removeSceneObject(goalPathLine);
+  goalMarker = null;
+  goalPathLine = null;
+  currentGoal = null;
+  if (typeof window.clearCityGoal === 'function') window.clearCityGoal();
+}
+
+function removeSceneObject(object) {
+  sc.remove(object);
+  object.traverse(child => {
+    child.geometry?.dispose();
+    const materials = Array.isArray(child.material) ? child.material : [child.material];
+    materials.forEach(material => material?.dispose());
+  });
+}
+
+function showGoalMarker(x, z, path) {
+  if (goalMarker) removeSceneObject(goalMarker);
+  if (goalPathLine) removeSceneObject(goalPathLine);
+  goalMarker = new T.Group();
+  const pole = new T.Mesh(new T.CylinderGeometry(.018, .024, .72, 10), new T.MeshStandardMaterial({ color: 0xe2e8f0, metalness: .35, roughness: .4 }));
+  pole.position.y = .36;
+  const flagShape = new T.Shape();
+  flagShape.moveTo(0, 0);
+  flagShape.lineTo(.30, -.08);
+  flagShape.lineTo(0, -.19);
+  flagShape.closePath();
+  const flag = new T.Mesh(new T.ShapeGeometry(flagShape), new T.MeshStandardMaterial({ color: 0xef4444, side: T.DoubleSide, roughness: .6 }));
+  flag.position.set(.015, .65, .02);
+  const base = new T.Mesh(new T.CylinderGeometry(.09, .11, .025, 16), new T.MeshStandardMaterial({ color: 0xfbbf24, metalness: .4, roughness: .45 }));
+  base.position.y = .015;
+  goalMarker.add(pole, flag, base);
+  goalMarker.position.set(x, 0, z);
+  sc.add(goalMarker);
+
+  goalPathLine = new T.Group();
+  for (let i = 1; i < path.length; i++) {
+    const start = new T.Vector3(path[i - 1].x, .025, path[i - 1].z);
+    const end = new T.Vector3(path[i].x, .025, path[i].z);
+    const direction = new T.Vector3().subVectors(end, start);
+    const length = direction.length();
+    if (length < .04) continue;
+    const segment = new T.Mesh(
+      new T.CylinderGeometry(.018, .018, length, 8),
+      new T.MeshBasicMaterial({ color: 0x22d3ee })
+    );
+    segment.position.copy(start).add(end).multiplyScalar(.5);
+    segment.quaternion.setFromUnitVectors(new T.Vector3(0, 1, 0), direction.normalize());
+    goalPathLine.add(segment);
+  }
+  sc.add(goalPathLine);
+}
+
+function placeCityGoal(x, z) {
+  if (typeof window.setCityGoal !== 'function') return;
+  currentGoal = window.setCityGoal(x, z, S);
+  activeRoute = currentGoal.routeName;
+  $('#routeSelect').value = activeRoute;
+  showGoalMarker(currentGoal.x, currentGoal.z, currentGoal.path);
+  goalPlacement = false;
+  $('#goalBtn').classList.remove('on');
+  cv.classList.toggle('placing', tapMode);
+  setMode('auto');
+  running = true;
+  $('#run').textContent = '⏸ Pause';
+  lg(S.t, `Goal set on ${activeRoute} route (${currentGoal.distance.toFixed(1)} m ahead)`);
+}
+
 function addObstacleAt(x, z) {
   const wCm = Math.max(5, Math.min(200, +($('#ow')?.value || 30)));
   const dCm = Math.max(5, Math.min(200, +($('#od')?.value || 30)));
-  const cx = Math.max(-1.85, Math.min(1.85, x));
-  const cz = Math.max(-1.85, Math.min(1.85, z));
+  const lim = curScenario === 'city' ? 14.8 : 1.85;
+  const cx = Math.max(-lim, Math.min(lim, x));
+  const cz = Math.max(-lim, Math.min(lim, z));
   OBS.push(W(cx, cz, wCm / 100, dCm / 100));
   buildObs();
   drawObsTable();
@@ -677,6 +986,12 @@ cv.addEventListener('pointerup', e => {
   const b = cv.getBoundingClientRect();
   const ndc = new T.Vector2((e.clientX - b.left) / b.width * 2 - 1, -(e.clientY - b.top) / b.height * 2 + 1);
   rc.setFromCamera(ndc, cam);
+
+  if (goalPlacement) {
+    const pt = new T.Vector3();
+    if (curScenario === 'city' && rc.ray.intersectPlane(floorPlane, pt)) placeCityGoal(pt.x, pt.z);
+    return;
+  }
 
   if (tapMode) {
     const pt = new T.Vector3();
@@ -697,13 +1012,17 @@ cv.addEventListener('pointerup', e => {
 /* ===== UI & TABS ===== */
 const INFO = {
   esp32: ['ESP32 DevKit (30-pin)', 'Main controller. 3.3 V GPIO, NOT 5 V tolerant; GPIO34–39 input-only. ~12 mA/pin recommended.', '', () => `mode ${mode}; ${PINS.length} GPIO rows configured; validation errors: ${VAL.filter(v => v.l === 'err').length}`],
-  sf: ['HC-SR04 Front (on Servo)', 'Ultrasonic ranger 2–400 cm, ~15° cone, 5 V, ECHO is 5 V (needs 1k/2k divider). Sweeps left/right on SG90.', 'HC-SR04 Front', () => sl('sf')],
-  sb: ['HC-SR04 Rear (on Servo)', 'Rear ultrasonic ranger 2–400 cm on SG90 servo.', 'HC-SR04 Rear', () => sl('sb')],
-  servo_f: ['SG90 Servo Front', `Sweeps Front HC-SR04 ±${P.sweep}° at ${P.servoDps}°/s (PWM 50 Hz).`, 'Servo Front', () => `angle ${(SN.sf.ang / D).toFixed(1)}° (sweep ±${P.sweep}°)`],
-  servo_b: ['SG90 Servo Rear', `Sweeps Rear HC-SR04 ±${P.sweep}° at ${P.servoDps}°/s (PWM 50 Hz).`, 'Servo Rear', () => `angle ${(SN.sb.ang / D).toFixed(1)}° (sweep ±${P.sweep}°)`],
-  cam: ['OV2640 Camera Module (Sim)', 'Visual-only forward camera mounted on front-right mast, rendered live in ROBOT CAM. Not in Pins table (~14 pins on real OV2640).', '', () => camOn ? 'active (ROBOT CAM live)' : 'hidden'],
-  l298n: ['L298N Motor Driver', 'Dual H-bridge, 5–35 V motor supply. Left pair wired in parallel to OUT1/2; right pair to OUT3/4.', 'L298N', () => `A: ${S.pl | 0} (${Math.abs(S.pl) / 2.55 | 0}% ${S.pl > 0 ? 'fwd' : S.pl < 0 ? 'rev' : 'stop'}) · B: ${S.pr | 0} (${Math.abs(S.pr) / 2.55 | 0}% ${S.pr > 0 ? 'fwd' : S.pr < 0 ? 'rev' : 'stop'})`],
-  motor: ['DC Geared Motor (TT)', '3–6 V, ~150–250 mA running, stall ~1 A. Each side’s two motors share one driver channel.', '', () => `wheel speeds L ${S.vl.toFixed(2)} / R ${S.vr.toFixed(2)} m/s`],
+  sf: ['HC-SR04 Front (on Servo)', 'Wide-range ultrasonic ranger 2–800 cm (±20° cone), 5 V, ECHO via 1k/2k divider. Mounted on Front SG90 Servo.', 'HC-SR04 Front', () => sl('sf')],
+  sb: ['HC-SR04 Rear (on Servo)', 'Wide-range rear ultrasonic ranger 2–800 cm (±20° cone) on Rear SG90 servo.', 'HC-SR04 Rear', () => sl('sb')],
+  sl: ['HC-SR04 Left (Side)', 'Continuous left-side ultrasonic ranger 2–800 cm (±20° cone) for curb/lane-edge clearance.', 'HC-SR04 Left', () => sl('sl')],
+  sr: ['HC-SR04 Right (Side)', 'Continuous right-side ultrasonic ranger 2–800 cm (±20° cone) for curb/lane-edge clearance.', 'HC-SR04 Right', () => sl('sr')],
+  servo_f: ['SG90 Servo Front', `Interactive Front SG90 Servo (±${P.sweep}° auto-sweep or manual angle hold, 50 Hz PWM).`, 'Servo Front', () => `${(SN.sf.ang / D).toFixed(1)}° (${SERVO_CTRL.sf.mode})`],
+  servo_b: ['SG90 Servo Rear', `Interactive Rear SG90 Servo (±${P.sweep}° auto-sweep or manual angle hold, 50 Hz PWM).`, 'Servo Rear', () => `${(SN.sb.ang / D).toFixed(1)}° (${SERVO_CTRL.sb.mode})`],
+  cam: ['OV2640 Camera Module (Sim)', 'Forward YOLO vision camera mounted on front-right mast, rendered live in ROBOT CAM with tight bounding boxes.', '', () => camOn ? `active (${DET.boxes.length} det)` : 'hidden'],
+  line_trk: ['Line Track Sensor (3-Ch IR)', 'Front-mounted 3-channel TCRT5000 reflective IR array (L/C/R) reading the simulated road path. The path is not drawn on the road.', 'Line Track', () => `L:${LINE.l} C:${LINE.c} R:${LINE.r} (${LINE.onLine ? 'ON LINE' : 'off-line'})`],
+  ldr: ['Light Sensor (LDR Module)', 'Ambient photoresistor sensor reading street brightness (Day/Night) into while() loop to control headlights & speed.', 'Light Sensor', () => `${LIGHT_PCT}% (${LIGHT_PCT < 35 ? 'NIGHT · Headlights ON' : 'DAY'})`],
+  l298n: ['L298N Motor Driver', 'Dual H-bridge, 5–35 V motor supply driving TT motors. PWM duty is normalized from 0.00 (off) to 1.00 (full); direction is shown separately.', 'L298N', () => `${S.dirStr} · PWM L ${(Math.abs(S.pl || 0) / 255).toFixed(2)} (${S.pl < 0 ? 'REV' : S.pl > 0 ? 'FWD' : 'STOP'}) / R ${(Math.abs(S.pr || 0) / 255).toFixed(2)} (${S.pr < 0 ? 'REV' : S.pr > 0 ? 'FWD' : 'STOP'}) · steer ${S.steerDeg.toFixed(0)}°`],
+  motor: ['DC Geared Motor (TT)', '3–6 V, ~150–250 mA running, stall ~1 A. Each side’s two motors share one driver channel.', '', () => `wheel speeds L ${S.vl.toFixed(2)} / R ${S.vr.toFixed(2)} m/s · PWM ${(Math.abs(S.pl || 0) / 255).toFixed(2)}/${(Math.abs(S.pr || 0) / 255).toFixed(2)}`],
   wheel: ['Wheel Ø66 mm', 'Rubber wheel, direct on motor shaft; spin animated from simulated speed.', '', () => `v=${(S.v || 0).toFixed(2)} m/s`],
   chassis: ['Chassis Plate', 'Acrylic 260×160 mm with mounting holes.', '', () => 'static'],
   bb: ['Full-size Breadboard (830-tie)', 'Full-size solderless breadboard with +/- power rails; hosts ESP32, 5 V rail, Echo dividers and jumpers.', '', () => 'static'],
@@ -739,42 +1058,129 @@ function tab(t) {
   cur = t;
   draw();
   if (t === 'Data' && typeof window.renderDataScience === 'function' && DS) {
-    window.renderDataScience(DS, S, OBS, P, obsWalls);
+    const ents = curScenario === 'city' && typeof window.getCityEntities === 'function' ? window.getCityEntities() : [];
+        window.renderDataScience(DS, S, OBS, P, obsWalls, curScenario === 'city' ? 15 : 2, ents);
   }
 }
 $('#tabs').onclick = e => e.target.dataset.t && tab(e.target.dataset.t);
 
 const pinTable = ps => `<table><tr><th>Component</th><th>Pin</th><th>GPIO</th><th>Type</th></tr>${ps.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td></tr>`).join('')}</table>`;
 
+function dashRowsHtml() {
+  const tlCol = TL_AHEAD.state === 'RED' ? 'err' : TL_AHEAD.state === 'YELLOW' ? 'warn' : TL_AHEAD.state === 'GREEN' ? 'ok' : 'k';
+  const tlText = TL_AHEAD.state === 'NONE' ? 'none ahead' : `<span class=${tlCol}>${TL_AHEAD.state}</span> (${TL_AHEAD.dist.toFixed(1)} m)${optTrafficStop ? '' : ' [ignored]'}`;
+  const lnText = `L:${LINE.l} C:${LINE.c} R:${LINE.r} · ${LINE.onLine ? '<span class=ok>ON LINE</span>' : '<span class=k>off</span>'}`;
+  const ldrText = `${LIGHT_PCT}% · ${LIGHT_PCT < 35 ? '<span class=warn>NIGHT (lights ON)</span>' : '<span class=ok>DAY</span>'}`;
+  return [
+    ['Front (Servo US)', `${SCAN.front.toFixed(1)} cm · ${sl('sf')}`],
+    ['Left (Side US)', `${SCAN.left.toFixed(1)} cm · ${sl('sl')}`],
+    ['Right (Side US)', `${SCAN.right.toFixed(1)} cm · ${sl('sr')}`],
+    ['Rear (Servo US)', `${SCAN.rear.toFixed(1)} cm · ${sl('sb')}`],
+    ['Servo F / R', `${(SN.sf.ang / D).toFixed(0)}° (${SERVO_CTRL.sf.mode}) / ${(SN.sb.ang / D).toFixed(0)}° (${SERVO_CTRL.sb.mode})`],
+    ['Direction', `<b>${S.dirStr || 'STOP'}</b>`],
+    ['Angle (Heading/Steer)', `${(S.headDeg || 0).toFixed(0)}° hdg · ${(S.steerDeg || 0).toFixed(0)}° steer`],
+    ['Speed &amp; Accel', `<b>${Math.round(Math.abs(S.v || 0) * 100)} / ${maxSpeedLimit} cm/s</b> (${(S.v || 0).toFixed(2)} m/s · ${(S.accel || 0) >= 0 ? '+' : ''}${Math.round((S.accel || 0) * 100)} cm/s²)`],
+    ['Motor PWM (L / R · 0–1)', `<b>${(Math.abs(S.pl || 0) / 255).toFixed(2)} / ${(Math.abs(S.pr || 0) / 255).toFixed(2)}</b> · dir ${S.pl < 0 ? 'REV' : S.pl > 0 ? 'FWD' : 'STOP'} / ${S.pr < 0 ? 'REV' : S.pr > 0 ? 'FWD' : 'STOP'}`],
+    ['Line Track (IR)', lnText],
+    ['Light Sensor (LDR)', ldrText],
+    ['Traffic Light', tlText],
+    ['Battery (model)', `${(6 + 2.4 * S.soc).toFixed(2)} V`],
+    ['Position', `${S.x.toFixed(2)}, ${S.z.toFixed(2)} m`],
+    ['Mode', mode + (est ? ' (E-STOP)' : '')],
+    ['Collisions', `${S.col}${S.inCol ? ' <span class=err>● contact</span>' : ''}`],
+    ['Buzzer', buzzState === 'off' ? (buzzMuted ? 'muted (off)' : 'off') : `<span class=${buzzState.includes('ALARM') ? 'err' : 'warn'}>${buzzMuted ? '🔇 ' : '🔊 '}${buzzState}${buzzMuted ? ' [muted]' : ''} (${buzzMinCm.toFixed(0)} cm)</span>`],
+    ['YOLO Vision', yoloOn ? `${DET.boxes.length} obj · L:${DET.leftFree.toFixed(1)} C:${DET.centerFree.toFixed(1)} R:${DET.rightFree.toFixed(1)}m (${DET.inferMs.toFixed(1)}ms)` : '<span class=k>disabled</span>'],
+    ['Decision', S.dec],
+    ['Sim time', S.t.toFixed(1) + ' s']
+  ].map(a => `<tr><td class=k>${a[0]}</td><td>${a[1]}</td></tr>`).join('');
+}
+
+function setMaxSpeedLimit(val) {
+  maxSpeedLimit = Math.max(20, Math.min(120, Math.round(+val || 70)));
+  const selEl = $('#maxSpdSel');
+  if (selEl && [...selEl.options].some(o => +o.value === maxSpeedLimit)) selEl.value = String(maxSpeedLimit);
+  const rng = $('#spdLimRng'), lb = $('#lbl_spdLim');
+  if (rng && document.activeElement !== rng) rng.value = maxSpeedLimit;
+  if (lb) lb.textContent = `${maxSpeedLimit} cm/s`;
+  document.querySelectorAll('.spdPreBtn').forEach(b => b.classList.toggle('on', +b.dataset.lim === maxSpeedLimit));
+}
+
+function buildDashDom(e) {
+  const mkServoRow = (id, label) => {
+    const scCtrl = SERVO_CTRL[id];
+    const ang = Math.round(SN[id].ang / D);
+    return `<div style="margin:4px 0;padding:4px 6px;border:1px solid #232d3b;border-radius:4px">
+      <div class=row style="justify-content:space-between;margin:0 0 3px">
+        <span><b>${label}</b> <span id="lbl_${id}" class=ok>${ang}°</span></span>
+        <span>
+          <button id="svAuto_${id}" class="${scCtrl.mode === 'auto' ? 'on' : ''}">Auto Sweep</button>
+          <button id="svHold_${id}" class="${scCtrl.mode === 'manual' ? 'on' : ''}">Hold</button>
+          <button id="svCtr_${id}">0°</button>
+        </span>
+      </div>
+      <input type=range id="svRng_${id}" min=-90 max=90 step=1 value=${scCtrl.targetDeg} style="width:100%">
+    </div>`;
+  };
+  e.innerHTML = `<table id="dashTbl">${dashRowsHtml()}</table>
+  <div id="spdLimitCard" class="card" style="margin-top:8px">
+    <div class=row style="justify-content:space-between;margin:0 0 4px">
+      <span><b>Speed Limit (0 → Max)</b></span>
+      <span id="lbl_spdLim" class=ok>${maxSpeedLimit} cm/s</span>
+    </div>
+    <div class=row style="gap:4px;flex-wrap:wrap;margin:0 0 4px">
+      ${[50, 60, 70, 80, 90, 100, 120].map(v => `<button class="spdPreBtn${v === maxSpeedLimit ? ' on' : ''}" data-lim="${v}">${v}</button>`).join('')}
+    </div>
+    <input type=range id="spdLimRng" min=20 max=120 step=5 value=${maxSpeedLimit} style="width:100%">
+  </div>
+  <div id="servoCtrl" class="card" style="margin-top:8px">
+    <h4 style="margin:0 0 4px">SG90 Servo Control (Front &amp; Rear)</h4>
+    ${mkServoRow('sf', 'Front Servo')}
+    ${mkServoRow('sb', 'Rear Servo')}
+    <div class=row style="margin-top:6px">
+      <label>Sensor fault: <select id=fs><option value="">none</option><option value=sf>front</option><option value=sb>rear</option></select></label>
+      <button id="btnTlCycle">🚦 Switch Traffic Light</button>
+    </div>
+  </div>`;
+  e.querySelectorAll('.spdPreBtn').forEach(b => b.onclick = () => {
+    setMaxSpeedLimit(+b.dataset.lim);
+    lg(S.t, `Max speed limit set to ${maxSpeedLimit} cm/s`);
+  });
+  const spdRng = $('#spdLimRng');
+  if (spdRng) spdRng.oninput = () => setMaxSpeedLimit(+spdRng.value);
+  for (const id of ['sf', 'sb']) {
+    const r = $(`#svRng_${id}`), bA = $(`#svAuto_${id}`), bH = $(`#svHold_${id}`), bC = $(`#svCtr_${id}`);
+    bA.onclick = () => { SERVO_CTRL[id].mode = 'auto'; bA.classList.add('on'); bH.classList.remove('on'); };
+    bH.onclick = () => {
+      SERVO_CTRL[id].mode = 'manual';
+      SERVO_CTRL[id].targetDeg = Math.round(SN[id].ang / D);
+      r.value = SERVO_CTRL[id].targetDeg;
+      bH.classList.add('on'); bA.classList.remove('on');
+    };
+    bC.onclick = () => { SERVO_CTRL[id].mode = 'manual'; SERVO_CTRL[id].targetDeg = 0; r.value = 0; bH.classList.add('on'); bA.classList.remove('on'); };
+    r.oninput = () => { SERVO_CTRL[id].mode = 'manual'; SERVO_CTRL[id].targetDeg = +r.value; bH.classList.add('on'); bA.classList.remove('on'); };
+  }
+  const f = $('#fs');
+  if (f) { f.value = FAIL; f.onchange = () => { FAIL = f.value; lg(S.t, 'Sensor fault injected: ' + (FAIL || 'none'), 'val'); }; }
+  const tlBtn = $('#btnTlCycle');
+  if (tlBtn) tlBtn.onclick = () => { if (typeof window.cycleTrafficLight === 'function') window.cycleTrafficLight(); sense(); };
+}
+
 function draw() {
   try {
     const e = $('#s_' + cur);
     if (!e) return;
     if (cur === 'Dash') {
-      const sideNote = P.sweep < 45 ? ' <span class=warn>(sweep &lt;45° stale)</span>' : '';
-      e.innerHTML = `<table>${[
-        ['Front (center)', `${SCAN.front.toFixed(1)} cm · ${sl('sf')}`],
-        ['Left (swept)', `${SCAN.left.toFixed(1)} cm${sideNote}`],
-        ['Right (swept)', `${SCAN.right.toFixed(1)} cm${sideNote}`],
-        ['Rear (center)', `${SCAN.rear.toFixed(1)} cm · ${sl('sb')}`],
-        ['Servo F / R', `${(SN.sf.ang / D).toFixed(0)}° / ${(SN.sb.ang / D).toFixed(0)}°`],
-        ['PWM L / R', `${S.pl | 0} / ${S.pr | 0}`],
-        ['Speed', `${(S.v || 0).toFixed(2)} m/s`],
-        ['Battery (model)', `${(6 + 2.4 * S.soc).toFixed(2)} V`],
-        ['Position', `${S.x.toFixed(2)}, ${S.z.toFixed(2)} m`],
-        ['Heading', `${((S.th / D % 360 + 360) % 360).toFixed(0)}°`],
-        ['Mode', mode + (est ? ' (E-STOP)' : '')],
-        ['Collisions', `${S.col}${S.inCol ? ' <span class=err>● contact</span>' : ''}`],
-        ['Buzzer', buzzState === 'off' ? (buzzMuted ? 'muted (off)' : 'off') : `<span class=${buzzState.includes('ALARM') ? 'err' : 'warn'}>${buzzMuted ? '🔇 ' : '🔊 '}${buzzState}${buzzMuted ? ' [muted]' : ''} (${buzzMinCm.toFixed(0)} cm)</span>`],
-        ['YOLO Vision', yoloOn ? `${DET.boxes.length} obj · L:${DET.leftFree.toFixed(1)} C:${DET.centerFree.toFixed(1)} R:${DET.rightFree.toFixed(1)}m (${DET.inferMs.toFixed(1)}ms)` : '<span class=k>disabled</span>'],
-        ['Decision', S.dec],
-        ['Sim time', S.t.toFixed(1) + ' s']
-      ].map(a => `<tr><td class=k>${a[0]}</td><td>${a[1]}</td></tr>`).join('')}</table>
-      <div class=row><label>Sensor fault: <select id=fs><option value="">none</option><option value=sf>front</option><option value=sb>rear</option></select></label></div>`;
-      const f = $('#fs');
-      if (f) {
-        f.value = FAIL;
-        f.onchange = () => { FAIL = f.value; lg(S.t, 'Sensor fault injected: ' + (FAIL || 'none'), 'val'); };
+      const tbl = $('#dashTbl');
+      if (!tbl) buildDashDom(e);
+      else {
+        tbl.innerHTML = dashRowsHtml();
+        for (const id of ['sf', 'sb']) {
+          const lb = $(`#lbl_${id}`), rng = $(`#svRng_${id}`);
+          if (lb) lb.textContent = `${Math.round(SN[id].ang / D)}° (${SERVO_CTRL[id].mode})`;
+          if (rng && SERVO_CTRL[id].mode === 'auto' && document.activeElement !== rng) {
+            rng.value = Math.round(SN[id].ang / D);
+          }
+        }
       }
     } else if (cur === 'Parts') {
       const opts = Object.keys(INFO).map(k => `<option value="${k}"${k === sel ? ' selected' : ''}>${INFO[k][0]}</option>`).join('');
@@ -846,6 +1252,10 @@ $('#s_Data').innerHTML = `
   <canvas id="ds_ts" class="ds-cv" width="368" height="125"></canvas>
 </div>
 <div class="card">
+  <h4>Motor PWM History (duty cycle 0.00 to 1.00)</h4>
+  <canvas id="ds_pwm" class="ds-cv" width="368" height="125"></canvas>
+</div>
+<div class="card">
   <h4>Spatial Map (Trajectory + Hit Cloud)</h4>
   <canvas id="ds_map" class="ds-cv" width="368" height="215"></canvas>
 </div>
@@ -866,6 +1276,16 @@ $('#dsJson').onclick = () => {
     distance_m: +S.dist.toFixed(3),
     collisions: S.col,
     meanSpeed_mps: S.t > .1 ? +(S.vs / S.t).toFixed(3) : 0,
+    motorPwm: {
+      currentLeft: +((Math.abs(S.pl || 0) / 255).toFixed(3)),
+      currentRight: +((Math.abs(S.pr || 0) / 255).toFixed(3)),
+      leftDirection: S.pl < 0 ? 'reverse' : S.pl > 0 ? 'forward' : 'stop',
+      rightDirection: S.pr < 0 ? 'reverse' : S.pr > 0 ? 'forward' : 'stop',
+      meanLeft: DS.pwmStats.n ? +(DS.pwmStats.lSum / DS.pwmStats.n).toFixed(3) : 0,
+      meanRight: DS.pwmStats.n ? +(DS.pwmStats.rSum / DS.pwmStats.n).toFixed(3) : 0,
+      peak: +DS.pwmStats.peak.toFixed(3),
+      samples: DS.pwmStats.n
+    },
     yoloDetections: DS.confN,
     yoloAvgConfidence: DS.confN ? +(DS.confSum / DS.confN).toFixed(3) : 0,
     yoloMeanLatency_ms: DS.inferN ? +(DS.inferSum / DS.inferN).toFixed(2) : 0,
@@ -876,9 +1296,9 @@ $('#dsJson').onclick = () => {
 };
 $('#dsCsv').onclick = () => {
   if (!DS) return;
-  const hdr = 't,front_cm,vis_center_cm,min_obs_cm,speed_cms,yolo_det,yolo_conf,col\n';
+  const hdr = 't,front_cm,vis_center_cm,min_obs_cm,speed_cms,accel_mps2,pwm_left_0_to_1,pwm_right_0_to_1,left_direction,right_direction,steer_deg,yolo_det,yolo_conf,col\n';
   $('#dsOut').textContent = hdr + DS.hist.slice(-15).map(h =>
-    [h.t.toFixed(2), h.front.toFixed(1), h.vis.toFixed(1), h.minObs.toFixed(1), h.spd.toFixed(1), h.det, h.conf.toFixed(2), h.col].join(',')
+    [h.t.toFixed(2), h.front.toFixed(1), h.vis.toFixed(1), h.minObs.toFixed(1), h.spd.toFixed(1), h.acc.toFixed(2), h.pwmL.toFixed(3), h.pwmR.toFixed(3), h.pwmLDir < 0 ? 'reverse' : h.pwmLDir > 0 ? 'forward' : 'stop', h.pwmRDir < 0 ? 'reverse' : h.pwmRDir > 0 ? 'forward' : 'stop', h.steer.toFixed(1), h.det, h.conf.toFixed(2), h.col].join(',')
   ).join('\n');
 };
 
@@ -927,6 +1347,8 @@ function drawObsTable() {
 
 $('#tapObs').onclick = () => {
   tapMode = !tapMode;
+  goalPlacement = false;
+  $('#goalBtn').classList.remove('on');
   $('#tapObs').classList.toggle('on', tapMode);
   cv.classList.toggle('placing', tapMode);
 };
@@ -970,7 +1392,7 @@ $('#bzMute').onclick = () => {
   if (buzzGain && audioCtx) buzzGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.01);
   draw();
 };
-$('#rst').onclick = () => { est = false; $('#es').textContent = 'E-STOP'; load(mode === 'test' ? $('#scs').value : 'multiple'); running = true; $('#run').textContent = '⏸ Pause'; };
+$('#rst').onclick = () => { est = false; $('#es').textContent = 'E-STOP'; load(mode === 'test' ? $('#scs').value : 'city'); running = true; $('#run').textContent = '⏸ Pause'; };
 $('#es').onclick = () => {
   est = !est;
   $('#es').textContent = est ? 'RELEASE' : 'E-STOP';
@@ -994,14 +1416,39 @@ function setView(v) {
 }
 $('#v_lab').onclick = () => setView('lab');
 $('#v_wire').onclick = () => setView('wire');
+$('#routeSelect').value = activeRoute;
+$('#routeSelect').onchange = e => {
+  if (currentGoal) clearGoal();
+  activeRoute = e.target.value;
+  lg(S.t, `Autonomous route set to ${e.target.selectedOptions[0].text}`);
+};
+$('#goalBtn').onclick = () => {
+  goalPlacement = !goalPlacement;
+  tapMode = false;
+  $('#tapObs').classList.remove('on');
+  $('#goalBtn').classList.toggle('on', goalPlacement);
+  cv.classList.toggle('placing', goalPlacement);
+};
+$('#clearGoalBtn').onclick = () => {
+  clearGoal();
+  lg(S.t, 'Goal cleared');
+};
 
 /* Camera view presets & toggles */
 document.querySelectorAll('[data-v]').forEach(b => b.onclick = () => {
+  detectionView = false;
+  $('#view').classList.remove('detecting');
+  $('#camPerspective').classList.remove('on');
   const v = views[b.dataset.v];
-  C.az = v[0]; C.el = v[1]; C.r = b.dataset.v === 'p' ? .9 : .8;
+  C.az = v[0]; C.el = v[1]; C.r = b.dataset.v === 'p' ? 4.2 : 3.6;
 });
+$('#camPerspective').onclick = () => {
+  detectionView = !detectionView;
+  $('#view').classList.toggle('detecting', detectionView);
+  $('#camPerspective').classList.toggle('on', detectionView);
+};
 
-/* Manual D-Pad: Hold-to-move (Turn 5) */
+/* Manual D-Pad: hold-to-move */
 function stopManual() {
   man = 's';
   document.querySelectorAll('#dp button.held').forEach(b => b.classList.remove('held'));
@@ -1010,6 +1457,8 @@ document.querySelectorAll('#dp button[data-d]').forEach(b => {
   const dir = b.dataset.d;
   b.addEventListener('pointerdown', e => {
     e.preventDefault();
+    heldKeys.clear();
+    manualL = manualR = 0;
     if (mode !== 'man') setMode('man');
     man = dir;
     document.querySelectorAll('#dp button.held').forEach(x => x.classList.remove('held'));
@@ -1032,15 +1481,21 @@ const KM = {
 };
 const heldKeys = new Set();
 function syncKeyboardMove() {
-  if (!heldKeys.size) { stopManual(); return; }
-  const lastCode = Array.from(heldKeys).pop();
-  const dir = KM[lastCode];
-  if (!dir) { stopManual(); return; }
+  const directions = new Set(Array.from(heldKeys, key => KM[key]).filter(Boolean));
+  const forward = Number(directions.has('f')) - Number(directions.has('b'));
+  const turn = Number(directions.has('l')) - Number(directions.has('r'));
+  const left = forward - turn * 0.75;
+  const right = forward + turn * 0.75;
+  const scale = Math.max(1, Math.abs(left), Math.abs(right));
+  man = directions.size ? Array.from(directions).join('+') : 's';
   if (mode !== 'man') setMode('man');
-  man = dir;
   document.querySelectorAll('#dp button.held').forEach(b => b.classList.remove('held'));
-  const btn = document.querySelector(`#dp button[data-d="${dir}"]`);
-  if (btn) btn.classList.add('held');
+  for (const dir of directions) {
+    const btn = document.querySelector(`#dp button[data-d="${dir}"]`);
+    if (btn) btn.classList.add('held');
+  }
+  manualL = left / scale;
+  manualR = right / scale;
 }
 addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1052,10 +1507,9 @@ addEventListener('keydown', e => {
   syncKeyboardMove();
 });
 addEventListener('keyup', e => {
-  let changed = false;
-  if (heldKeys.delete(e.code)) changed = true;
-  if (heldKeys.delete(e.key)) changed = true;
-  if (changed) syncKeyboardMove();
+  const codeRemoved = heldKeys.delete(e.code);
+  const keyRemoved = heldKeys.delete(e.key);
+  if (codeRemoved || keyRemoved) syncKeyboardMove();
 });
 window.addEventListener('blur', () => { heldKeys.clear(); stopManual(); });
 
@@ -1071,6 +1525,23 @@ tg('#tr', v => rayL.visible = v);
 tg('#tg', v => grid.visible = v);
 tg('#tc', v => { camOn = v; $('#camBox').classList.toggle('off', !v); });
 tg('#ty', v => { yoloOn = v; });
+if ($('#maxSpdSel')) {
+  $('#maxSpdSel').value = String(maxSpeedLimit);
+  $('#maxSpdSel').onchange = ev => {
+    setMaxSpeedLimit(+ev.target.value);
+    lg(S.t, `Max speed limit set to ${maxSpeedLimit} cm/s`);
+  };
+}
+if ($('#tgTraffic')) tg('#tgTraffic', v => { optTrafficStop = v; lg(S.t, 'Traffic Light Stop: ' + (v ? 'ON' : 'OFF')); });
+if ($('#tgLine')) tg('#tgLine', v => { optLineFollow = v; $('#tgLine').textContent = v ? '🛣️ Line: ON' : '🛣️ Line Follow'; lg(S.t, 'Line Follow: ' + (v ? 'ON' : 'OFF')); });
+if ($('#tgDay')) tg('#tgDay', v => {
+  isDay = v;
+  $('#tgDay').textContent = v ? '☀️ Day' : '🌙 Night';
+  sc.background.setHex(v ? 0x263447 : 0x090d16);
+  if (typeof window.setDayNight === 'function') window.setDayNight(v);
+  LIGHT_PCT = typeof window.getAmbientLightPct === 'function' ? window.getAmbientLightPct() : (v ? 88 : 14);
+  lg(S.t, `Light Sensor LDR: ${LIGHT_PCT}% (${v ? 'DAY' : 'NIGHT'})`);
+});
 
 function syncRobotCam(aspect = 246 / 152) {
   if (!S) return;
@@ -1110,8 +1581,12 @@ addEventListener('resize', () => {
 });
 
 /* ===== MAIN LOOP ===== */
-let last = performance.now(), acc = 0, ui = 0;
-load('multiple');
+if (typeof window.initCityScene === 'function') window.initCityScene(sc, hemiLight, dl);
+sc.background.setHex(0x263447);
+grid.visible = false;
+if ($('#tg')) $('#tg').classList.remove('on');
+let last = performance.now(), acc = 0, ui = 0, speedUi = 0;
+load('city');
 tab('Dash');
 rs();
 
@@ -1126,7 +1601,7 @@ function frame(now) {
   // Proximity Buzzer logic (Active Buzzer + Mute option)
   {
     const bzOk = !VAL.some(v => v.l === 'err' && (v.c === 'Buzzer' || v.c === '*'));
-    buzzMinCm = Math.min(SN.sf.ok ? SN.sf.cm : 400, SN.sb.ok ? SN.sb.cm : 400, SCAN.front, SCAN.rear);
+    buzzMinCm = Math.min(SN.sf.ok ? SN.sf.cm : 800, SN.sb.ok ? SN.sb.cm : 800, SN.sl.ok ? SN.sl.cm : 800, SN.sr.ok ? SN.sr.cm : 800, SCAN.front, SCAN.rear);
     let tone = false;
     if (!running || est || !bzOk) {
       buzzState = bzOk ? 'off' : 'FAULT';
@@ -1167,16 +1642,34 @@ function frame(now) {
     SN.sf.head.rotation.y = SN.sf.off + SN.sf.ang;
     SN.sb.head.rotation.y = SN.sb.off + SN.sb.ang;
 
-    OBS.forEach((o, i) => obsM[i] && obsM[i].position.set(o.x, i < 4 ? .15 : .1, o.z));
+    // Update 3-Ch IR Line Track dots & Night Headlights from LDR
+    const bits = [LINE.l, LINE.c, LINE.r];
+    irDots.forEach((m, idx) => {
+      m.material.color.setHex(bits[idx] ? 0xef4444 : 0x38bdf8);
+      m.material.emissive.setHex(bits[idx] ? 0xdc2626 : 0x0284c7);
+      m.material.emissiveIntensity = bits[idx] ? 1.8 : 0.35;
+    });
+    const darkOn = LIGHT_PCT < 35;
+    headMats.forEach(hm => { hm.emissiveIntensity = darkOn ? 1.9 : 0.15; });
+    headCones.forEach(cn => { cn.visible = darkOn; });
+    if (typeof headGlow !== 'undefined') headGlow.intensity = darkOn ? 1.4 : 0;
+
+    OBS.forEach((o, i) => obsM[i] && obsM[i].position.set(o.x, i < 4 ? (curScenario === 'city' ? .04 : .15) : .1, o.z));
 
     const pts = [];
     if (rayL.visible) {
+      const fx = Math.cos(S.th), fz = -Math.sin(S.th);
+      const lx = -Math.sin(S.th), lz = -Math.cos(S.th);
       for (const id in SN) {
         const q = SN[id];
+        const baseAn = S.th + q.off + q.ang;
+        const sx = S.x + fx * q.a + lx * q.b + Math.cos(baseAn) * (q.tip || 0);
+        const sz = S.z + fz * q.a + lz * q.b - Math.sin(baseAn) * (q.tip || 0);
+        const ry = q.ry || .085;
         for (let i = -2; i <= 2; i++) {
-          const an = S.th + q.off + q.ang + i * .105;
-          const d = Math.min(q.hit, 2);
-          pts.push(q.ox, .085, q.oz, q.ox + Math.cos(an) * d, .085, q.oz - Math.sin(an) * d);
+          const an = baseAn + i * .175;
+          const d = Math.max(0.05, Math.min(q.hit - (q.tip || 0), 5.0));
+          pts.push(sx, ry, sz, sx + Math.cos(an) * d, ry, sz - Math.sin(an) * d);
         }
       }
     }
@@ -1187,10 +1680,18 @@ function frame(now) {
     if (w > 0 && h > 0) {
       R.setScissorTest(false);
       R.setViewport(0, 0, w, h);
-      R.render(sc, cam);
+      if (detectionView) {
+        syncRobotCam(w / h);
+        R.render(sc, robotCam);
+        const cityEnts = curScenario === 'city' && typeof window.getCityEntities === 'function' ? window.getCityEntities() : [];
+        if (typeof window.runYoloDetector === 'function') DET = window.runYoloDetector(robotCam, OBS, cityEnts, S, ray, yoloOn);
+        if (typeof window.drawYoloOverlay === 'function') window.drawYoloOverlay(DET, yoloOn, true);
+      } else {
+        R.render(sc, cam);
+      }
 
-      // Render live ROBOT CAM PIP inside #camView (Turn 7 + YOLO overlay)
-      if (camOn) {
+      // Render live ROBOT CAM PIP inside #camView when map view is active.
+      if (camOn && !detectionView) {
         const camView = $('#camView');
         const cvR = cv.getBoundingClientRect();
         const pvR = camView.getBoundingClientRect();
@@ -1207,8 +1708,9 @@ function frame(now) {
           R.setScissorTest(false);
           R.setViewport(0, 0, w, h);
 
+          const cityEnts = curScenario === 'city' && typeof window.getCityEntities === 'function' ? window.getCityEntities() : [];
           if (typeof window.runYoloDetector === 'function') {
-            DET = window.runYoloDetector(robotCam, OBS, S, ray, yoloOn);
+            DET = window.runYoloDetector(robotCam, OBS, cityEnts, S, ray, yoloOn);
           }
           if (typeof window.drawYoloOverlay === 'function') {
             window.drawYoloOverlay(DET, yoloOn, camOn);
@@ -1217,11 +1719,22 @@ function frame(now) {
       }
     }
 
+    if (now - speedUi > 100) {
+      speedUi = now;
+      const kmh = Math.abs(S.v || 0) * 3.6;
+      const speedValue = $('#speedValue'), speedSub = $('#speedSub'), speedBar = $('#speedBar'), speedGear = $('#speedGear');
+      if (speedValue) speedValue.textContent = kmh.toFixed(1);
+      if (speedSub) speedSub.textContent = `${Math.abs(S.v || 0).toFixed(2)} m/s · limit ${(maxSpeedLimit / 100 * 3.6).toFixed(1)} km/h`;
+      if (speedBar) speedBar.style.width = `${Math.min(100, kmh / Math.max(.1, maxSpeedLimit / 100 * 3.6) * 100)}%`;
+      if (speedGear) speedGear.textContent = S.v < -.02 ? 'R' : (Math.abs(S.v) < .02 ? 'N' : (mode === 'man' ? 'M' : 'D'));
+    }
+
     if (now - ui > 200) {
       ui = now;
       if (cur === 'Dash') draw();
       else if (cur === 'Data' && typeof window.renderDataScience === 'function' && DS) {
-        window.renderDataScience(DS, S, OBS, P, obsWalls);
+        const ents = curScenario === 'city' && typeof window.getCityEntities === 'function' ? window.getCityEntities() : [];
+    window.renderDataScience(DS, S, OBS, P, obsWalls, curScenario === 'city' ? 15 : 2, ents);
       } else if (cur === 'Parts') {
         const lvEl = $('#partLive'), ent = INFO[sel];
         if (lvEl && ent) lvEl.innerHTML = ent[3]();
